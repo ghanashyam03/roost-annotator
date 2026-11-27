@@ -1,0 +1,1166 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Roost Box Annotator</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+<style>
+:root {
+  --bg: #eef2f0; --panel: #ffffff; --panel-2: #f6f8f7; --fg: #15201c; --muted: #5a6b64; --line: #d5ddd9;
+  --accent: #c4561a; --accent-ink: #ffffff; --accent-soft: #fbe6d9; --stage: #0b0f0e; --stage-ink: #dfe8e4;
+  --ok: #1f8a4c; --warn: #b7791f; --bad: #c53b3b; --focus: #2b6cb0;
+  --font-ui: "Instrument Sans", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0e1312; --panel: #151c1a; --panel-2: #1a2320; --fg: #e3ebe7; --muted: #90a39b; --line: #26322e;
+    --accent: #ff8a3d; --accent-ink: #1a0e05; --accent-soft: #3a2415; --ok: #46c47c; --warn: #e0a84a; --bad: #ff7676; --focus: #7fb2ff; color-scheme: dark; }
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { background: var(--bg); color: var(--fg); font: 15px/1.45 var(--font-ui); }
+button, input, select, textarea { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+[hidden] { display: none !important; }
+h1, h2, h3 { margin: 0; line-height: 1.2; text-wrap: balance; }
+.muted { color: var(--muted); } .small { font-size: 13px; } .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+.eyebrow { font-size: 11px; font-weight: 600; letter-spacing: .08em; text-transform: uppercase; color: var(--muted); }
+.btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; border: 1px solid var(--line); background: var(--panel-2);
+  border-radius: 8px; padding: 8px 12px; cursor: pointer; font-weight: 500; white-space: nowrap; }
+.btn:hover { border-color: var(--muted); } .btn:disabled { opacity: .45; cursor: not-allowed; }
+.btn.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 600; }
+.btn.ghost { background: transparent; } .btn.sm { padding: 4px 9px; font-size: 13px; } .btn.danger { color: var(--bad); }
+.btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
+.kbd { font-family: var(--font-mono); font-size: 11px; border: 1px solid currentColor; border-radius: 4px; padding: 0 4px; opacity: .7; }
+.chip { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; font-weight: 600; border-radius: 999px; padding: 1px 9px; border: 1px solid var(--line); white-space: nowrap; }
+.chip.ok { color: var(--ok); border-color: currentColor; } .chip.warn { color: var(--warn); border-color: currentColor; } .chip.bad { color: var(--bad); border-color: currentColor; } .chip.acc { color: var(--accent); border-color: currentColor; }
+input[type=text], input[type=password], input[type=number], select, textarea { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; width: 100%; min-width: 0; }
+textarea { resize: vertical; min-height: 70px; }
+label.field { display: grid; gap: 5px; } label.field > span { font-size: 13px; font-weight: 600; color: var(--muted); }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; } .spacer { flex: 1; }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 16px; display: grid; gap: 12px; min-width: 0; }
+.banner { padding: 9px 12px; border-radius: 8px; background: var(--accent-soft); border: 1px solid var(--accent); font-size: 14px; }
+.banner.info { background: var(--panel-2); border-color: var(--line); }
+.err { color: var(--bad); font-size: 14px; }
+.table-wrap { overflow-x: auto; }
+table.t { border-collapse: collapse; width: 100%; font-size: 14px; }
+table.t th, table.t td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+table.t th { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+table.t td.num { text-align: right; font-family: var(--font-mono); }
+.progress { height: 8px; border-radius: 4px; background: var(--panel-2); border: 1px solid var(--line); overflow: hidden; }
+.progress > i { display: block; height: 100%; background: var(--accent); width: 0; transition: width .3s; }
+
+/* page shell */
+#app { min-height: 100%; display: flex; flex-direction: column; }
+.topbar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px max(16px, env(safe-area-inset-right, 0px)) 8px max(16px, env(safe-area-inset-left, 0px));
+  background: var(--panel); border-bottom: 1px solid var(--line); }
+.brand { display: flex; align-items: center; gap: 8px; font-weight: 700; background: none; border: 0; padding: 0; cursor: pointer; }
+.brand-mark { width: 22px; height: 22px; border-radius: 5px; background: radial-gradient(circle at 50% 55%, #fff6c8 0 18%, #ffb340 28%, #d4421b 52%, #2a0d3d 80%); }
+.page { width: 100%; max-width: 1040px; margin: 0 auto; padding: 24px max(16px, env(safe-area-inset-right, 0px)) 48px max(16px, env(safe-area-inset-left, 0px)); display: grid; gap: 20px; }
+.join { max-width: 440px; }
+.hero h1 { font-size: 26px; letter-spacing: -.02em; } .hero p { margin: 6px 0 0; color: var(--muted); max-width: 62ch; }
+.cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; display: grid; gap: 12px; align-content: start; }
+.card h3 { font-size: 18px; }
+.task { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: center; text-align: left; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel-2); cursor: pointer; width: 100%; }
+.task:hover { border-color: var(--accent); }
+.task strong { font-size: 15px; } .task .muted { grid-column: 1; font-size: 13px; }
+.task.main { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); } .task.main .muted { color: inherit; opacity: .85; }
+
+/* work screen */
+.work { flex: 1; display: grid; grid-template-rows: auto 1fr auto; min-height: 0; height: 100%; background: var(--stage); color: var(--stage-ink); }
+body.working { overflow: hidden; } body.working #app { height: 100%; }
+.wbar { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 8px max(12px, env(safe-area-inset-right, 0px)) 8px max(12px, env(safe-area-inset-left, 0px)); background: #121816; border-bottom: 1px solid #222c29; font-size: 14px; }
+.wbar .btn, .wfoot .btn { background: #1c2522; border-color: #2c3834; color: var(--stage-ink); }
+.wbar .btn[aria-pressed="true"], .wfoot .btn[aria-pressed="true"] { background: #3a2415; border-color: #ff8a3d; }
+.wbar .progress { width: 160px; background: #1c2522; border-color: #2c3834; }
+.wmid { position: relative; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) auto; }
+.stage { position: relative; overflow: hidden; touch-action: none; min-height: 0; cursor: grab; }
+.stage.draw { cursor: crosshair; } .stage.tap { cursor: cell; } .stage.panning { cursor: grabbing; }
+.stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.stage-msg { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; text-align: center; padding: 16px; color: var(--stage-ink); }
+.side { width: 280px; background: var(--panel); color: var(--fg); border-left: 1px solid var(--line); overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
+.side > * { flex-shrink: 0; }
+.side .list { min-height: 120px; }
+.wfoot { padding: 10px max(12px, env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px)) max(12px, env(safe-area-inset-left, 0px)); background: #121816; border-top: 1px solid #222c29; display: grid; gap: 8px; }
+.answers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.ans { border: 2px solid transparent; border-radius: 12px; padding: 12px 8px; font-weight: 700; font-size: 17px; cursor: pointer; display: grid; gap: 2px; justify-items: center; color: #0b0f0e; }
+.ans small { font-weight: 500; font-size: 12px; opacity: .75; }
+.ans.bat { background: #38D27A; } .ans.no { background: #FF8A80; } .ans.unsure { background: #F4C45E; } .ans.off { background: #9EC5FF; }
+.ans:active { transform: scale(.98); } .ans.chosen { border-color: #fff; box-shadow: 0 0 0 2px #fff inset; }
+.qtext { font-size: 18px; font-weight: 600; text-align: center; }
+.hint { font-size: 13px; color: #9fb2a8; text-align: center; }
+.list { display: grid; gap: 3px; max-height: 50vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; padding: 3px; background: var(--panel-2); }
+.li { display: grid; grid-template-columns: 1fr auto; gap: 6px; align-items: center; padding: 6px 8px; border-radius: 6px; cursor: pointer; border: 1px solid transparent; text-align: left; background: none; width: 100%; font-size: 14px; }
+.li:hover { border-color: var(--line); } .li.cur { background: var(--accent-soft); border-color: var(--accent); }
+.li .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.labelbtns { display: grid; gap: 6px; }
+.labelbtn { display: grid; grid-template-columns: 14px 1fr auto; gap: 8px; align-items: center; text-align: left; padding: 7px 9px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel-2); cursor: pointer; }
+.labelbtn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); }
+.sw { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; display: inline-block; }
+.modal-back { position: fixed; inset: 0; background: rgba(0,0,0,.5); display: grid; place-items: center; z-index: 50; padding: 16px; }
+.modal { background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 12px; width: min(680px, 100%); max-height: 90vh; overflow: auto; padding: 20px; display: grid; gap: 14px; }
+.toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: calc(90px + env(safe-area-inset-bottom, 0px)); background: var(--fg); color: var(--bg); padding: 9px 14px; border-radius: 8px; font-size: 14px; z-index: 60; max-width: calc(100% - 32px); }
+.keys { display: grid; grid-template-columns: auto 1fr; gap: 5px 12px; font-size: 14px; }
+@media (max-width: 820px) {
+  .wmid { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) auto; }
+  .side { width: auto; border-left: 0; border-top: 1px solid var(--line); max-height: 34vh; }
+  .ans { font-size: 15px; padding: 10px 4px; } .ans small { display: none; }
+  .wbar .progress { width: 90px; }
+}
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div id="app">
+  <header class="topbar" id="topbar">
+    <button class="brand" id="brand" type="button"><span class="brand-mark" aria-hidden="true"></span><span>Roost Box Annotator</span></button>
+    <span class="spacer"></span>
+    <span id="who" class="small"></span>
+  </header>
+  <main id="main" style="flex:1;min-height:0;display:flex;flex-direction:column"></main>
+</div>
+<div id="modalRoot"></div>
+<script>
+"use strict";
+/* =============================================================================
+   Roost Box Annotator — shared annotation on free Supabase.
+   People join with a team code + name + 4-digit PIN. Everyone's answers are
+   stored separately; only the admin changes the reference labels.
+   ========================================================================== */
+const SUPABASE_URL = "https://elkzlzhclxvdcylwceaf.supabase.co";
+const SUPABASE_KEY = "sb_publishable_tJfdRGze_E4aW5_7Zlx0sw_pRRwIyUk";   // public by design; access is enforced by row-level security
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY, { auth: { persistSession: true, autoRefreshToken: true, storageKey: "roost-auth" } });
+
+const DEFAULT_LABELS = [
+  { key: "BAT", name: "Bat", color: "#38D27A", hotkey: "b", role: "positive", hint: "Confirmed bat" },
+  { key: "AMBIGUOUS", name: "Not sure", color: "#F4C45E", hotkey: "a", role: "ignore", hint: "Could be a bat" },
+  { key: "NON_BAT", name: "Non-bat", color: "#FF6B6B", hotkey: "n", role: "negative", hint: "Warm look-alike (optional)" },
+];
+const CSV_FIELDS = ["image_id","filename","annotation_id","bat_id","label","class_label","visibility","x_center","y_center",
+  "bbox_x1","bbox_y1","bbox_x2","bbox_y2","bbox_width","bbox_height","image_width","image_height","confidence","notes"];
+const ANSWER_TO_LABEL = { bat: "BAT", unsure: "AMBIGUOUS", not_bat: null, off: "BAT" };
+const LABEL_TO_ANSWER = { BAT: "bat", AMBIGUOUS: "unsure" };
+const VOTES_NEEDED = 2, ROUND = 40, MATCH_PX = 7, MATCH_EXPAND = 5;
+const WEB_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
+
+// ------------------------------------------------------------------ state
+const S = {
+  me: null,                 // {id, name, is_admin}
+  datasets: [], ds: null, images: [], imgById: new Map(), summary: new Map(), people: new Map(),
+  screen: "home",
+};
+const V = { scale: 1, ox: 0, oy: 0, fit: 1, anim: null };
+let W = null;              // current work screen controller
+const bitmapCache = new Map(); // storage_path|orient -> {bmp, gray, data}
+
+// ------------------------------------------------------------------ helpers
+const $ = (s, r = document) => r.querySelector(s);
+function h(tag, attrs, ...kids) {
+  const el = document.createElement(tag);
+  if (attrs) for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k === "class") el.className = v; else if (k === "text") el.textContent = v;
+    else if (k.startsWith("on")) el.addEventListener(k.slice(2), v); else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const c of kids.flat()) { if (c == null || c === false) continue; el.append(c.nodeType ? c : document.createTextNode(String(c))); }
+  return el;
+}
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const uid8 = () => Math.random().toString(36).slice(2, 8) + Date.now().toString(36).slice(-4);
+const stem = f => String(f).replace(/\.[^.]+$/, "");
+const center = b => [(b.x1 + b.x2) / 2, (b.y1 + b.y2) / 2];
+function lsGet(k, d) { try { const v = localStorage.getItem(k); return v == null ? d : JSON.parse(v); } catch { return d; } }
+function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} }
+let toastT = null;
+function toast(msg) { let t = $("#toast"); if (!t) { t = h("div", { class: "toast", id: "toast", role: "status" }); document.body.append(t); } t.textContent = msg; t.hidden = false; clearTimeout(toastT); toastT = setTimeout(() => (t.hidden = true), 2600); }
+function errText(e) { return (e && (e.message || e.error_description || e.code)) || String(e); }
+function labelsOf(ds) { return (ds && Array.isArray(ds.labels) && ds.labels.length) ? ds.labels : DEFAULT_LABELS; }
+function labelOf(key) { return labelsOf(S.ds).find(l => l.key === key) || { key, name: key, color: "#ffffff", role: "positive" }; }
+const isCheckable = b => { const r = labelOf(b.label).role; return r === "positive" || r === "ignore"; };
+function seededShuffle(arr, seedStr) {
+  let s = 0; for (const c of String(seedStr)) s = (s * 31 + c.charCodeAt(0)) >>> 0;
+  const rnd = () => ((s = (s * 1664525 + 1013904223) >>> 0) / 4294967296);
+  const a = arr.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a;
+}
+function matches(a, b) {
+  const [ax, ay] = center(a), [bx, by] = center(b);
+  if (Math.hypot(ax - bx, ay - by) <= MATCH_PX) return true;
+  const inside = (x, y, r) => x >= r.x1 - MATCH_EXPAND && x <= r.x2 + MATCH_EXPAND && y >= r.y1 - MATCH_EXPAND && y <= r.y2 + MATCH_EXPAND;
+  return inside(ax, ay, b) || inside(bx, by, a);
+}
+function moved(a, b) { return Math.max(Math.abs(a.x1 - b.x1), Math.abs(a.y1 - b.y1), Math.abs(a.x2 - b.x2), Math.abs(a.y2 - b.y2)) > 0.25; }
+function normBox(b) { return Object.assign({}, b, { x1: Math.min(b.x1, b.x2), x2: Math.max(b.x1, b.x2), y1: Math.min(b.y1, b.y2), y2: Math.max(b.y1, b.y2) }); }
+
+// ------------------------------------------------------------------ modal
+function openModal(content) {
+  const root = $("#modalRoot"); root.replaceChildren();
+  const back = h("div", { class: "modal-back", onclick: e => { if (e.target === back) closeModal(); } }, h("div", { class: "modal", role: "dialog", "aria-modal": "true" }, content));
+  root.append(back); const f = back.querySelector("input,select,textarea,button"); if (f) f.focus();
+}
+function closeModal() { $("#modalRoot").replaceChildren(); }
+const modalOpen = () => !!$("#modalRoot").firstChild;
+
+// ------------------------------------------------------------------ boot & identity
+async function boot() {
+  $("#brand").onclick = () => goHome();
+  window.addEventListener("keydown", onKey);
+  window.addEventListener("keyup", e => { if (e.key === " ") spaceDown = false; });
+  const { data } = await sb.auth.getSession();
+  if (data.session) {
+    const prof = await loadMyProfile();
+    if (prof) { S.me = prof; return goHome(); }
+  }
+  renderJoin();
+}
+async function loadMyProfile() {
+  const { data: dev } = await sb.from("devices").select("profile_id").maybeSingle();
+  if (!dev) return null;
+  const { data: p } = await sb.from("profiles").select("id,name,is_admin").eq("id", dev.profile_id).maybeSingle();
+  return p || null;
+}
+function renderWho() {
+  const w = $("#who"); w.replaceChildren();
+  if (!S.me) return;
+  w.append(h("span", { class: "row", style: "gap:8px" }, h("span", { text: S.me.name }), S.me.is_admin ? h("span", { class: "chip acc", text: "Admin" }) : null,
+    h("button", { class: "btn sm ghost", type: "button", onclick: switchPerson }, "Switch person")));
+}
+async function switchPerson() { await sb.auth.signOut(); S.me = null; bitmapCache.clear(); renderWho(); renderJoin(); }
+
+function renderJoin() {
+  document.body.classList.remove("working");
+  const main = $("#main"); main.replaceChildren();
+  const saved = lsGet("roost:join", {});
+  const name = h("input", { type: "text", id: "jName", autocomplete: "nickname", maxlength: 40, placeholder: "e.g. Priya", value: saved.name || "" });
+  const pin = h("input", { type: "password", id: "jPin", inputmode: "numeric", maxlength: 4, placeholder: "4 digits", autocomplete: "off" });
+  const team = h("input", { type: "text", id: "jTeam", placeholder: "from the person who sent you the link", value: saved.team || new URLSearchParams(location.search).get("team") || "", autocomplete: "off" });
+  const err = h("div", { class: "err", role: "alert" });
+  const go = h("button", { class: "btn primary", type: "submit" }, "Start");
+  const form = h("form", { class: "panel" },
+    h("label", { class: "field" }, h("span", { text: "Your name" }), name),
+    h("label", { class: "field" }, h("span", { text: "Pick a 4-digit PIN" }), pin, h("span", { class: "small muted", style: "font-weight:400", text: "Any 4 digits. Use the same name and PIN if you come back on another phone or computer." })),
+    h("label", { class: "field" }, h("span", { text: "Team code" }), team),
+    err, h("div", { class: "row" }, go));
+  form.addEventListener("submit", async e => {
+    e.preventDefault(); err.textContent = "";
+    if (name.value.trim().length < 2) { err.textContent = "Please type your name."; return; }
+    if (!/^\d{4}$/.test(pin.value)) { err.textContent = "The PIN must be exactly 4 digits."; return; }
+    if (!team.value.trim()) { err.textContent = "Please type the team code."; return; }
+    go.disabled = true; go.textContent = "Starting…";
+    try {
+      let { data: s } = await sb.auth.getSession();
+      if (!s.session) { const r = await sb.auth.signInAnonymously(); if (r.error) throw r.error; }
+      const { data, error } = await sb.rpc("join_team", { p_team_code: team.value.trim(), p_name: name.value.trim(), p_pin: pin.value });
+      if (error) throw error;
+      if (data.error) {
+        err.textContent = { wrong_team_code: "That team code isn't right. Check the message you were sent.", name_taken: "Someone already uses this name with a different PIN. If it's you, type your PIN again; otherwise add your surname.",
+          locked: "Too many wrong PINs for this name. Wait 15 minutes and try again.", bad_name: "Please use 2–40 characters for your name.", bad_pin: "The PIN must be exactly 4 digits." }[data.error] || data.error;
+        go.disabled = false; go.textContent = "Start"; return;
+      }
+      lsSet("roost:join", { name: name.value.trim(), team: team.value.trim() });
+      S.me = data; goHome();
+    } catch (ex) { err.textContent = "Couldn't connect: " + errText(ex); go.disabled = false; go.textContent = "Start"; }
+  });
+  main.append(h("div", { class: "page join" },
+    h("div", { class: "hero" }, h("h1", { text: "Help spot bats in thermal images" }),
+      h("p", { text: "No account needed. Type your name, choose a PIN, and enter the team code you were given." })), form));
+  name.focus();
+}
+
+// ------------------------------------------------------------------ data
+async function loadDatasets() {
+  const { data, error } = await sb.from("datasets").select("*").order("created_at");
+  if (error) throw error; S.datasets = data || [];
+}
+async function loadDataset(ds) {
+  S.ds = ds;
+  const { data, error } = await sb.from("images").select("*").eq("dataset_id", ds.id).order("ord");
+  if (error) throw error;
+  S.images = data || []; S.imgById = new Map(S.images.map(i => [i.id, i]));
+  await loadSummary();
+}
+async function loadSummary() {
+  const { data, error } = await sb.rpc("vote_summary", { p_dataset: S.ds.id });
+  if (error) throw error;
+  S.summary = new Map((data || []).map(r => [r.image_id + "|" + r.target + "|" + r.box_id, r]));
+}
+async function loadPeople() {
+  const { data } = await sb.from("profiles").select("id,name,is_admin");
+  S.people = new Map((data || []).map(p => [p.id, p]));
+}
+const personName = id => (S.people.get(id) || {}).name || "Someone";
+function refBoxes(img) { return (img.reference && img.reference.boxes) || []; }
+function batSize() {
+  const s = []; for (const im of S.images) for (const b of refBoxes(im)) if (labelOf(b.label).role === "positive") s.push(Math.max(b.x2 - b.x1, b.y2 - b.y1));
+  if (!s.length) return 20; s.sort((a, b) => a - b); return clamp(s[s.length >> 1], 6, 400);
+}
+// box status from votes against the reference
+function boxStatus(img, b) {
+  const r = S.summary.get(img.id + "|ref|" + b.id);
+  const expect = LABEL_TO_ANSWER[b.label];
+  if (b.dec) return { st: "decided", r };
+  if (!r || r.n < VOTES_NEEDED) return { st: "pending", r };
+  const answers = { bat: r.bat + r.off, not_bat: r.not_bat, unsure: r.unsure };
+  const top = Object.entries(answers).filter(([, n]) => n > 0);
+  if (top.length === 1) return { st: top[0][0] === expect && !r.off ? "confirmed" : "suggested", to: top[0][0], r };
+  return { st: "disputed", r };
+}
+
+// ------------------------------------------------------------------ image loading
+async function rawBitmap(blob) {   // ignore EXIF rotation: copy bytes, set Orientation = 1
+  const buf = new Uint8Array(await blob.arrayBuffer()); const dv = new DataView(buf.buffer);
+  if (dv.getUint16(0) === 0xFFD8) { let p = 2;
+    while (p + 4 < buf.length && buf[p] === 0xFF) { const m = buf[p + 1], len = dv.getUint16(p + 2);
+      if (m === 0xE1 && dv.getUint32(p + 4) === 0x45786966) { const t = p + 10, le = dv.getUint16(t) === 0x4949; const ifd = t + dv.getUint32(t + 4, le), n = dv.getUint16(ifd, le);
+        for (let i = 0; i < n; i++) { const e = ifd + 2 + i * 12; if (dv.getUint16(e, le) === 0x0112) dv.setUint16(e + 8, 1, le); } break; }
+      if (m === 0xDA) break; p += 2 + len; } }
+  return createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
+}
+async function getImage(img) {
+  const key = img.storage_path + "|" + img.orient;
+  if (bitmapCache.has(key)) { const v = bitmapCache.get(key); bitmapCache.delete(key); bitmapCache.set(key, v); return v; }
+  const { data, error } = await sb.storage.from("images").download(img.storage_path);
+  if (error) throw error;
+  const bmp = img.orient === "none" ? await rawBitmap(data) : await createImageBitmap(data);
+  const c = document.createElement("canvas"); c.width = 64; c.height = 64; const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(bmp, 0, 0, 64, 64);
+  let gray = false; try { const d = x.getImageData(0, 0, 64, 64).data; let m = 0; for (let k = 0; k < d.length; k += 4) m = Math.max(m, Math.abs(d[k] - d[k + 1]), Math.abs(d[k + 1] - d[k + 2])); gray = m < 12; } catch {}
+  const v = { bmp, gray, data: null, display: bmp, adjKey: "" };
+  bitmapCache.set(key, v); while (bitmapCache.size > 8) { const k0 = bitmapCache.keys().next().value; bitmapCache.delete(k0); }
+  return v;
+}
+function pixels(v) {
+  if (!v.data) { const c = document.createElement("canvas"); c.width = v.bmp.width; c.height = v.bmp.height; const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(v.bmp, 0, 0); v.data = x.getImageData(0, 0, c.width, c.height); }
+  return v.data;
+}
+
+// ------------------------------------------------------------------ display adjustments (shared)
+const ADJ = Object.assign({ clahe: false, boost: 0, palette: "grey" }, lsGet("roost:adj", {}));
+function saveAdj() { lsSet("roost:adj", ADJ); }
+function adjKey() { return `${ADJ.clahe}|${ADJ.boost}|${ADJ.palette}`; }
+function displayFor(v) {
+  const key = adjKey();
+  if (v.adjKey === key) return v.display;
+  v.adjKey = key;
+  if (!ADJ.clahe && !ADJ.boost && (!v.gray || ADJ.palette === "grey")) { v.display = v.bmp; return v.display; }
+  const src = pixels(v).data, w = v.bmp.width, hh = v.bmp.height, n = w * hh;
+  const out = new ImageData(w, hh), o = out.data;
+  const tone = new Uint8ClampedArray(256); for (let i = 0; i < 256; i++) tone[i] = clamp(i * (1 + 0.35 * ADJ.boost) + 12 * ADJ.boost, 0, 255);
+  let lum = null, lum2 = null;
+  if (ADJ.clahe) { lum = new Uint8Array(n); for (let i = 0, j = 0; i < n; i++, j += 4) lum[i] = v.gray ? src[j] : (77 * src[j] + 150 * src[j + 1] + 29 * src[j + 2]) >> 8; lum2 = clahe(lum, w, hh, v.gray ? 3 : 2.5, 8, 8); }
+  if (v.gray) { const pal = paletteLut(ADJ.palette); for (let i = 0, j = 0; i < n; i++, j += 4) { const q = tone[lum2 ? lum2[i] : src[j]] * 3; o[j] = pal[q]; o[j + 1] = pal[q + 1]; o[j + 2] = pal[q + 2]; o[j + 3] = 255; } }
+  else for (let i = 0, j = 0; i < n; i++, j += 4) { const d = lum2 ? lum2[i] - lum[i] : 0; o[j] = tone[clamp(src[j] + d, 0, 255)]; o[j + 1] = tone[clamp(src[j + 1] + d, 0, 255)]; o[j + 2] = tone[clamp(src[j + 2] + d, 0, 255)]; o[j + 3] = 255; }
+  const c = document.createElement("canvas"); c.width = w; c.height = hh; c.getContext("2d").putImageData(out, 0, 0); v.display = c; return c;
+}
+function clahe(lum, w, hgt, clip, tx, ty) {
+  const tw = Math.ceil(w / tx), th = Math.ceil(hgt / ty), luts = new Uint8Array(tx * ty * 256), hist = new Uint32Array(256);
+  for (let a = 0; a < ty; a++) for (let b = 0; b < tx; b++) { hist.fill(0);
+    const x0 = b * tw, y0 = a * th, x1 = Math.min(w, x0 + tw), y1 = Math.min(hgt, y0 + th), area = Math.max(1, (x1 - x0) * (y1 - y0));
+    for (let y = y0; y < y1; y++) { let p = y * w + x0; for (let x = x0; x < x1; x++, p++) hist[lum[p]]++; }
+    const lim = Math.max(1, Math.floor(clip * area / 256)); let ex = 0; for (let k = 0; k < 256; k++) if (hist[k] > lim) { ex += hist[k] - lim; hist[k] = lim; }
+    const add = Math.floor(ex / 256); let rem = ex - add * 256; for (let k = 0; k < 256; k++) { hist[k] += add; if (rem > 0) { hist[k]++; rem--; } }
+    let cdf = 0; const base = (a * tx + b) * 256, sc = 255 / area; for (let k = 0; k < 256; k++) { cdf += hist[k]; luts[base + k] = Math.min(255, Math.round(cdf * sc)); } }
+  const out = new Uint8Array(w * hgt), c0 = new Int32Array(w), c1 = new Int32Array(w), ax = new Float32Array(w);
+  for (let x = 0; x < w; x++) { const f = (x + 0.5) / tw - 0.5, i0 = Math.floor(f); ax[x] = i0 < 0 ? 0 : clamp(f - i0, 0, 1); c0[x] = clamp(i0, 0, tx - 1); c1[x] = clamp(i0 + 1, 0, tx - 1); }
+  for (let y = 0; y < hgt; y++) { const f = (y + 0.5) / th - 0.5, j0 = Math.floor(f), ay = j0 < 0 ? 0 : clamp(f - j0, 0, 1); const r0 = clamp(j0, 0, ty - 1) * tx, r1 = clamp(j0 + 1, 0, ty - 1) * tx; let p = y * w;
+    for (let x = 0; x < w; x++, p++) { const v = lum[p], A = luts[(r0 + c0[x]) * 256 + v], B = luts[(r0 + c1[x]) * 256 + v], C = luts[(r1 + c0[x]) * 256 + v], D = luts[(r1 + c1[x]) * 256 + v], t = ax[x];
+      out[p] = (A + (B - A) * t) * (1 - ay) + (C + (D - C) * t) * ay; } }
+  return out;
+}
+const PAL = { inferno: [[0, 0, 0, 4], [.25, 87, 16, 110], [.5, 188, 55, 84], [.75, 249, 142, 9], [1, 252, 255, 164]], ironbow: [[0, 0, 0, 0], [.2, 32, 0, 96], [.4, 140, 0, 140], [.6, 230, 60, 30], [.8, 255, 170, 0], [1, 255, 255, 220]] };
+function paletteLut(name) { const lut = new Uint8ClampedArray(768), st = PAL[name];
+  for (let v = 0; v < 256; v++) { if (!st) { lut[v * 3] = lut[v * 3 + 1] = lut[v * 3 + 2] = v; continue; } const t = v / 255; let k = 0; while (k < st.length - 2 && t > st[k + 1][0]) k++;
+    const [t0, r0, g0, b0] = st[k], [t1, r1, g1, b1] = st[k + 1], u = (t - t0) / (t1 - t0); lut[v * 3] = r0 + (r1 - r0) * u; lut[v * 3 + 1] = g0 + (g1 - g0) * u; lut[v * 3 + 2] = b0 + (b1 - b0) * u; }
+  return lut; }
+function adjControls(onChange) {
+  const c = h("button", { class: "btn sm", type: "button", "aria-pressed": String(ADJ.clahe), title: "Contrast boost (C)" }, "Contrast");
+  c.onclick = () => { ADJ.clahe = !ADJ.clahe; c.setAttribute("aria-pressed", String(ADJ.clahe)); saveAdj(); onChange(); };
+  const b = h("button", { class: "btn sm", type: "button", title: "Brighten" }, "Brighten " + (ADJ.boost ? "+" + ADJ.boost : "off"));
+  b.onclick = () => { ADJ.boost = (ADJ.boost + 1) % 3; b.textContent = "Brighten " + (ADJ.boost ? "+" + ADJ.boost : "off"); saveAdj(); onChange(); };
+  const p = h("select", { title: "Colours", style: "width:auto;padding:4px 6px;background:#1c2522;border-color:#2c3834;color:var(--stage-ink)" }, ...[["grey", "Grey"], ["ironbow", "Ironbow"], ["inferno", "Inferno"]].map(([v, t]) => h("option", { value: v, text: t })));
+  p.value = ADJ.palette; p.onchange = () => { ADJ.palette = p.value; saveAdj(); onChange(); };
+  c._toggle = () => c.click();
+  return [c, b, p];
+}
+
+// ------------------------------------------------------------------ viewer (shared canvas)
+let drawPending = false, spaceDown = false;
+function stageEl() { return $("#stage"); }
+function stageSize() { const s = stageEl(); return s ? [s.clientWidth, s.clientHeight] : [0, 0]; }
+function requestDraw() { if (!drawPending) { drawPending = true; requestAnimationFrame(drawFrame); } }
+function computeFit(w, hh) { const [cw, ch] = stageSize(); return Math.max(0.01, Math.min((cw - 16) / w, (ch - 16) / hh)); }
+function viewFit(w, hh, animate) { const [cw, ch] = stageSize(); const s = computeFit(w, hh); V.fit = s; setView(s, (cw - w * s) / 2, (ch - hh * s) / 2, animate); }
+function viewBox(b, w, hh, animate, factor = 7) {
+  const [cw, ch] = stageSize(); V.fit = computeFit(w, hh);
+  const bw = Math.max(4, b.x2 - b.x1), bh = Math.max(4, b.y2 - b.y1);
+  const s = clamp(Math.min(cw / (bw * factor), ch / (bh * factor)), V.fit, Math.max(V.fit * 24, 12));
+  const [cx, cy] = center(b); setView(s, cw / 2 - cx * s, ch / 2 - cy * s, animate);
+}
+function viewRect(r, w, hh, animate) {
+  const [cw, ch] = stageSize(); V.fit = computeFit(w, hh);
+  const s = clamp(Math.min((cw - 24) / (r.x2 - r.x1), (ch - 24) / (r.y2 - r.y1)), V.fit, V.fit * 24);
+  const [cx, cy] = center(r); setView(s, cw / 2 - cx * s, ch / 2 - cy * s, animate);
+}
+function setView(s, ox, oy, animate) {
+  cancelAnimationFrame(V.anim);
+  if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) { V.scale = s; V.ox = ox; V.oy = oy; requestDraw(); return; }
+  const s0 = V.scale, x0 = V.ox, y0 = V.oy, t0 = performance.now(), dur = 260;
+  const step = t => { const u = clamp((t - t0) / dur, 0, 1), e = 1 - Math.pow(1 - u, 3);
+    // interpolate in log-scale for a natural zoom
+    const sc = Math.exp(Math.log(s0) + (Math.log(s) - Math.log(s0)) * e);
+    const [cw, ch] = stageSize(); const ix0 = (cw / 2 - x0) / s0, iy0 = (ch / 2 - y0) / s0, ix1 = (cw / 2 - ox) / s, iy1 = (ch / 2 - oy) / s;
+    const ix = ix0 + (ix1 - ix0) * e, iy = iy0 + (iy1 - iy0) * e;
+    V.scale = sc; V.ox = cw / 2 - ix * sc; V.oy = ch / 2 - iy * sc; requestDraw();
+    if (u < 1) V.anim = requestAnimationFrame(step); };
+  V.anim = requestAnimationFrame(step);
+}
+function zoomAt(ns, sx, sy) { ns = clamp(ns, V.fit * 0.3, Math.max(V.fit * 64, 48)); const ix = (sx - V.ox) / V.scale, iy = (sy - V.oy) / V.scale; V.scale = ns; V.ox = sx - ix * ns; V.oy = sy - iy * ns; requestDraw(); }
+const toImg = (sx, sy) => [(sx - V.ox) / V.scale, (sy - V.oy) / V.scale];
+function drawFrame() {
+  drawPending = false; const cv = $("#cv"); if (!cv || !W) return;
+  const [cw, ch] = stageSize(), dpr = window.devicePixelRatio || 1;
+  if (cv.width !== Math.round(cw * dpr) || cv.height !== Math.round(ch * dpr)) { cv.width = Math.round(cw * dpr); cv.height = Math.round(ch * dpr); }
+  const x = cv.getContext("2d"); x.setTransform(dpr, 0, 0, dpr, 0, 0); x.fillStyle = "#0b0f0e"; x.fillRect(0, 0, cw, ch);
+  if (W.pic) { x.save(); x.imageSmoothingEnabled = V.scale < 2; x.translate(V.ox, V.oy); x.scale(V.scale, V.scale); x.drawImage(displayFor(W.pic), 0, 0); x.restore(); }
+  if (W.overlay) W.overlay(x, cw, ch);
+}
+function strokeBox(x, b, color, o = {}) {
+  const sx = b.x1 * V.scale + V.ox, sy = b.y1 * V.scale + V.oy, w = (b.x2 - b.x1) * V.scale, hh = (b.y2 - b.y1) * V.scale;
+  x.save(); x.globalAlpha = o.alpha == null ? 1 : o.alpha; x.strokeStyle = color; x.lineWidth = o.width || 2; x.setLineDash(o.dash || []);
+  if (o.halo) { x.strokeStyle = "rgba(0,0,0,.7)"; x.lineWidth = (o.width || 2) + 3; x.strokeRect(sx - 1, sy - 1, w + 2, hh + 2); x.strokeStyle = color; x.lineWidth = o.width || 2; }
+  x.strokeRect(Math.round(sx) + .5, Math.round(sy) + .5, Math.max(1, w), Math.max(1, hh));
+  if (o.brackets) { const L = Math.max(8, Math.min(18, w / 2)), g = 6; x.lineWidth = 3; x.setLineDash([]);
+    for (const [px, py, dx, dy] of [[sx - g, sy - g, 1, 1], [sx + w + g, sy - g, -1, 1], [sx - g, sy + hh + g, 1, -1], [sx + w + g, sy + hh + g, -1, -1]]) { x.beginPath(); x.moveTo(px, py + dy * L); x.lineTo(px, py); x.lineTo(px + dx * L, py); x.stroke(); } }
+  if (o.cross) { x.beginPath(); x.moveTo(sx, sy); x.lineTo(sx + w, sy + hh); x.moveTo(sx + w, sy); x.lineTo(sx, sy + hh); x.stroke(); }
+  if (o.tag) { x.setLineDash([]); x.font = "600 12px 'Instrument Sans', sans-serif"; const tw = x.measureText(o.tag).width, ty = sy > 18 ? sy - 5 : sy + hh + 15; x.fillStyle = "rgba(8,12,11,.8)"; x.fillRect(sx - 1, ty - 12, tw + 8, 16); x.fillStyle = color; x.fillText(o.tag, sx + 3, ty); }
+  x.restore();
+}
+// pointer handling with a per-mode "tap" and optional "drag-edit" hook
+const pointers = new Map(); let gesture = null;
+function bindStage(opts) {
+  const st = stageEl();
+  new ResizeObserver(() => { if (W && W.onResize) W.onResize(); requestDraw(); }).observe(st);
+  st.addEventListener("contextmenu", e => e.preventDefault());
+  st.addEventListener("wheel", e => { e.preventDefault(); const r = st.getBoundingClientRect(); zoomAt(V.scale * Math.exp(-clamp(e.deltaY, -300, 300) * (e.ctrlKey ? 0.01 : 0.0022)), e.clientX - r.left, e.clientY - r.top); }, { passive: false });
+  const loc = e => { const r = st.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
+  st.addEventListener("pointerdown", e => {
+    st.setPointerCapture(e.pointerId); pointers.set(e.pointerId, loc(e));
+    if (pointers.size === 2) { const [a, b] = [...pointers.values()]; gesture = { mode: "pinch", d0: Math.hypot(a[0] - b[0], a[1] - b[1]), s0: V.scale, mid: [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2] }; return; }
+    const [sx, sy] = loc(e);
+    const panOnly = e.button === 1 || e.button === 2 || spaceDown || (W && W.panTool);
+    if (!panOnly && e.button === 0 && opts.onDown) { const g = opts.onDown(sx, sy, e); if (g) { gesture = g; return; } }
+    gesture = { mode: "pan", last: [sx, sy], start: [sx, sy], moved: false, button: e.button };
+  });
+  st.addEventListener("pointermove", e => {
+    if (pointers.has(e.pointerId)) pointers.set(e.pointerId, loc(e));
+    if (!gesture) return; const [sx, sy] = loc(e);
+    if (gesture.mode === "pinch") { if (pointers.size < 2) return; const [a, b] = [...pointers.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]), mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
+      V.ox += mid[0] - gesture.mid[0]; V.oy += mid[1] - gesture.mid[1]; gesture.mid = mid; zoomAt(gesture.s0 * d / gesture.d0, mid[0], mid[1]); return; }
+    if (gesture.mode === "pan") { if (Math.hypot(sx - gesture.start[0], sy - gesture.start[1]) > 4) { gesture.moved = true; st.classList.add("panning"); }
+      V.ox += sx - gesture.last[0]; V.oy += sy - gesture.last[1]; gesture.last = [sx, sy]; requestDraw(); return; }
+    if (opts.onMove) opts.onMove(sx, sy, gesture);
+  });
+  const up = e => {
+    pointers.delete(e.pointerId); st.classList.remove("panning"); if (!gesture) return; const g = gesture; gesture = null; const [sx, sy] = loc(e);
+    if (g.mode === "pinch") return;
+    if (g.mode === "pan") { if (!g.moved && g.button === 0 && opts.onTap) opts.onTap(sx, sy); return; }
+    if (opts.onUp) opts.onUp(sx, sy, g);
+  };
+  st.addEventListener("pointerup", up); st.addEventListener("pointercancel", up);
+}
+function workShell(title, opts = {}) {
+  document.body.classList.add("working");
+  const main = $("#main"); main.replaceChildren();
+  const bar = h("div", { class: "wbar" });
+  const stage = h("div", { class: "stage", id: "stage" }, h("canvas", { id: "cv" }), h("div", { class: "stage-msg", id: "stageMsg" }));
+  const side = opts.side ? h("aside", { class: "side", id: "side" }) : null;
+  const foot = h("div", { class: "wfoot", id: "wfoot" });
+  main.append(h("section", { class: "work" }, bar, h("div", { class: "wmid" }, stage, side), foot));
+  bar.append(h("button", { class: "btn sm", type: "button", onclick: () => exitWork() }, "← Back"), h("strong", { text: title }));
+  return { bar, stage, side, foot };
+}
+function setMsg(t) { const m = $("#stageMsg"); if (m) m.textContent = t || ""; }
+async function exitWork() { if (W && W.beforeExit) await W.beforeExit(); W = null; document.body.classList.remove("working"); if (S.ds) await refreshAndHome(); else goHome(); }
+async function refreshAndHome() { try { await loadSummary(); } catch {} goHome(); }
+
+// ------------------------------------------------------------------ HOME
+async function goHome() {
+  W = null; document.body.classList.remove("working"); closeModal(); renderWho();
+  const main = $("#main"); main.replaceChildren();
+  const page = h("div", { class: "page" }); main.append(page);
+  page.append(h("div", { class: "hero" }, h("h1", { text: `Hi ${S.me.name}` }),
+    h("p", { text: "Pick a dataset and a task. Everything you do is saved as your own answers; nobody's labels get overwritten." })));
+  if (!S.me.is_admin) page.append(h("div", { class: "row small" }, h("button", { class: "btn sm ghost", type: "button", onclick: adminCodeModal }, "I'm the admin")));
+  const holder = h("div", { class: "cards" }, h("div", { class: "muted", text: "Loading datasets…" })); page.append(holder);
+  try { await loadDatasets(); await loadPeople(); } catch (e) { holder.replaceChildren(h("div", { class: "err", text: "Couldn't load datasets: " + errText(e) })); return; }
+  holder.replaceChildren();
+  if (!S.datasets.length) holder.append(h("div", { class: "panel" }, h("strong", { text: "No datasets yet." }),
+    h("span", { class: "muted", text: S.me.is_admin ? "Create one with the button below." : "The admin hasn't added any images yet. Check back later." })));
+  for (const ds of S.datasets) holder.append(await datasetCard(ds));
+  if (S.me.is_admin) page.append(h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: () => datasetModal(null) }, "New dataset")));
+  page.append(h("div", { class: "panel small" }, h("strong", { text: "What the tasks mean" }),
+    h("div", null, h("b", { text: "Quick check: " }), "you are shown one box at a time on the real image and answer Bat / Not a bat / Not sure. About 2 seconds each."),
+    h("div", null, h("b", { text: "Find missed bats: " }), "you look over one part of an image at a time and tap any bat that has no box."),
+    h("div", null, h("b", { text: "Draw boxes: " }), "the full editor. Label an image yourself, or start from someone's labels and correct them. Your copy is saved separately.")));
+}
+async function datasetCard(ds) {
+  S.ds = ds;
+  let imgs = [], summ = [];
+  try {
+    const [a, b] = await Promise.all([sb.from("images").select("id,reference").eq("dataset_id", ds.id), sb.rpc("vote_summary", { p_dataset: ds.id })]);
+    imgs = a.data || []; summ = b.data || [];
+  } catch {}
+  const sm = new Map(summ.map(r => [r.image_id + "|" + r.target + "|" + r.box_id, r]));
+  let total = 0, done = 0, mine = 0;
+  for (const im of imgs) for (const b of refBoxes(im)) if (isCheckable(b)) { total++; const r = sm.get(im.id + "|ref|" + b.id); if (b.dec || (r && r.n >= VOTES_NEEDED)) done++; if (r && r.mine) mine++; }
+  const pct = total ? Math.round(100 * done / total) : 0;
+  const open = async fn => { try { await loadDataset(ds); fn(); } catch (e) { toast("Couldn't open: " + errText(e)); } };
+  const card = h("div", { class: "card" },
+    h("div", null, h("h3", { text: ds.name }), ds.description ? h("div", { class: "small muted", text: ds.description }) : null),
+    h("div", { class: "small muted", text: `${imgs.length} images · ${total} boxes to check · ${pct}% checked · you've answered ${mine}` }),
+    h("div", { class: "progress" }, h("i", { style: `width:${pct}%` })),
+    total ? h("button", { class: "task main", type: "button", onclick: () => open(startQuickCheck) }, h("strong", { text: "Quick check" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Is this a bat? One box at a time." })) : null,
+    imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(startFindMissed) }, h("strong", { text: "Find missed bats" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Tap bats that have no box." })) : null,
+    imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(openDrawPicker) }, h("strong", { text: "Draw boxes" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Label an image, or correct someone's labels." })) : null);
+  if (ds.guidelines) card.append(h("details", null, h("summary", { class: "small", text: "Guidelines" }), h("div", { class: "small", style: "white-space:pre-wrap;margin-top:6px", text: ds.guidelines })));
+  if (S.me.is_admin) card.append(h("div", { class: "row" },
+    h("button", { class: "btn sm", type: "button", onclick: () => open(openResults) }, "Results"),
+    h("button", { class: "btn sm", type: "button", onclick: () => open(uploadModal) }, "Add images"),
+    h("button", { class: "btn sm", type: "button", onclick: () => open(importModal) }, "Import labels"),
+    h("button", { class: "btn sm", type: "button", onclick: () => datasetModal(ds) }, "Settings")));
+  return card;
+}
+function adminCodeModal() {
+  const code = h("input", { type: "password", id: "admCode", autocomplete: "off" }); const err = h("div", { class: "err" });
+  const go = h("button", { class: "btn primary", type: "button" }, "Unlock admin");
+  go.onclick = async () => { go.disabled = true; const { data, error } = await sb.rpc("claim_admin", { p_code: code.value });
+    if (error || (data && data.error)) { err.textContent = "That code isn't right."; go.disabled = false; return; }
+    S.me.is_admin = true; closeModal(); toast("Admin tools unlocked"); goHome(); };
+  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Admin" }), h("div", { class: "small muted", text: "Type the admin code once on this device." }), code, err, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel"))));
+}
+
+// ================================================================== QUICK CHECK
+function buildQueue() {
+  const items = [];
+  for (const im of S.images) for (const b of refBoxes(im)) {
+    if (!isCheckable(b) || b.dec) continue;
+    const r = S.summary.get(im.id + "|ref|" + b.id);
+    if (r && (r.mine || r.n >= VOTES_NEEDED)) continue;
+    items.push({ img: im, box: b, target: "ref", n: r ? r.n : 0, pri: labelOf(b.label).role === "ignore" ? 0 : 1 });
+  }
+  // people spread across images: each person gets their own image order
+  const order = new Map(seededShuffle(S.images.map(i => i.id), S.me.id).map((id, k) => [id, k]));
+  items.sort((a, b) => a.pri - b.pri || (a.n ? 0 : 1) - (b.n ? 0 : 1) || order.get(a.img.id) - order.get(b.img.id) || (a.box.y1 - b.box.y1) || (a.box.x1 - b.box.x1));
+  // keep the round on few images: take the first item's image group first
+  const round = []; const byImg = new Map();
+  for (const it of items) { if (!byImg.has(it.img.id)) byImg.set(it.img.id, []); byImg.get(it.img.id).push(it); }
+  for (const it of items) { if (round.length >= ROUND) break; const g = byImg.get(it.img.id); if (!g) continue; byImg.delete(it.img.id); for (const x of g) { if (round.length >= ROUND) break; round.push(x); } }
+  return { round, remaining: items.length };
+}
+async function startQuickCheck() {
+  const q = buildQueue();
+  if (!q.round.length) { toast("Everything here has been checked. Thank you!"); return goHome(); }
+  const ui = workShell("Quick check");
+  const prog = h("div", { class: "progress" }, h("i")); const progTxt = h("span", { class: "mono small" });
+  const others = h("button", { class: "btn sm", type: "button", "aria-pressed": "false", title: "Show other boxes (O)" }, "Other boxes");
+  const whole = h("button", { class: "btn sm", type: "button", title: "Whole image (W)" }, "Whole image");
+  const back = h("button", { class: "btn sm", type: "button", title: "Back (Backspace)" }, "↶ Undo");
+  const help = h("button", { class: "btn sm ghost", type: "button" }, "?");
+  const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
+  ui.bar.append(h("span", { class: "spacer" }), progTxt, prog, back, others, whole, cBtn, bBtn, pSel, help);
+  const qtext = h("div", { class: "qtext", text: "Is the box in the middle a bat?" });
+  const hint = h("div", { class: "hint", text: "Zoom with the wheel or two fingers, drag to look around. 1 Bat · 2 Not a bat · 3 Not sure · 4 Bat, but the box is off" });
+  const mk = (cls, label, sub, key, ans) => h("button", { class: "ans " + cls, type: "button", onclick: () => answer(ans) }, label, h("small", { text: sub + "  [" + key + "]" }));
+  const answers = h("div", { class: "answers" }, mk("bat", "Bat", "clearly a bat", "1", "bat"), mk("no", "Not a bat", "leaf, bark, fork…", "2", "not_bat"), mk("unsure", "Not sure", "can't tell", "3", "unsure"), mk("off", "Box is off", "bat, wrong box", "4", "off"));
+  const fixRow = h("div", { class: "row", hidden: true }, h("span", { class: "small", text: "Drag the box or its corners to fit the bat, then" }),
+    h("button", { class: "btn primary", type: "button", onclick: () => saveFix() }, "Save fix"), h("button", { class: "btn", type: "button", onclick: () => cancelFix() }, "Cancel"));
+  ui.foot.append(qtext, answers, fixRow, hint);
+  ui.stage.classList.remove("draw");
+
+  let idx = 0, done = 0, history = [], showOthers = false, fixing = null;
+  const total = q.round.length;
+  const updateProg = () => { prog.firstChild.style.width = (100 * done / total) + "%"; progTxt.textContent = `${done}/${total}`; back.disabled = !history.length; };
+  W = { pic: null, cur: null, panTool: false,
+    overlay(x) {
+      const it = W.cur; if (!it || W.picId !== it.img.id) return;
+      if (showOthers) for (const b of refBoxes(it.img)) if (b !== it.box && isCheckable(b)) strokeBox(x, b, labelOf(b.label).color, { width: 1, alpha: .7, dash: [3, 3] });
+      const b = fixing || it.box;
+      strokeBox(x, b, "#ffffff", { width: 2, halo: true, brackets: true });
+      if (fixing) for (const [hx, hy] of handles(fixing)) { const sx = hx * V.scale + V.ox, sy = hy * V.scale + V.oy; x.fillStyle = "#fff"; x.fillRect(sx - 5, sy - 5, 10, 10); }
+    },
+    onResize() { if (W.cur && W.pic && !fixing) viewBox(W.cur.box, W.pic.bmp.width, W.pic.bmp.height, false); },
+    keys(e, k) {
+      if (fixing) { if (k === "enter") saveFix(); if (k === "escape") cancelFix(); return true; }
+      if (k === "1" || k === "b") answer("bat"); else if (k === "2" || k === "n") answer("not_bat"); else if (k === "3" || k === "u") answer("unsure"); else if (k === "4") answer("off");
+      else if (k === "backspace") undoLast(); else if (k === "o") toggleOthers(); else if (k === "w" || k === "f") showWhole(); else if (k === "z") zoomBack(); else if (k === "c") cBtn.click(); else return false;
+      return true;
+    },
+  };
+  const toggleOthers = () => { showOthers = !showOthers; others.setAttribute("aria-pressed", String(showOthers)); requestDraw(); };
+  const showWhole = () => { if (W.pic) viewFit(W.pic.bmp.width, W.pic.bmp.height, true); };
+  const zoomBack = () => { if (W.cur && W.pic) viewBox(W.cur.box, W.pic.bmp.width, W.pic.bmp.height, true); };
+  others.onclick = toggleOthers; whole.onclick = showWhole; back.onclick = () => undoLast(); help.onclick = () => quickHelp();
+  bindStage({
+    onDown(sx, sy) { if (!fixing) return null; const hn = hitHandle(fixing, sx, sy); if (hn) return { mode: "resize", hn };
+      const [ix, iy] = toImg(sx, sy); if (ix >= fixing.x1 && ix <= fixing.x2 && iy >= fixing.y1 && iy <= fixing.y2) return { mode: "move", start: [ix, iy], orig: Object.assign({}, fixing) }; return null; },
+    onMove(sx, sy, g) { const [ix, iy] = toImg(sx, sy);
+      if (g.mode === "resize") { if (g.hn.includes("w")) fixing.x1 = ix; if (g.hn.includes("e")) fixing.x2 = ix; if (g.hn.includes("n")) fixing.y1 = iy; if (g.hn.includes("s")) fixing.y2 = iy; }
+      else if (g.mode === "move") { const dx = ix - g.start[0], dy = iy - g.start[1]; Object.assign(fixing, { x1: g.orig.x1 + dx, x2: g.orig.x2 + dx, y1: g.orig.y1 + dy, y2: g.orig.y2 + dy }); }
+      requestDraw(); },
+    onUp() { fixing = normBox(fixing); requestDraw(); },
+  });
+  async function show(i, animate) {
+    idx = i; const it = q.round[i]; W.cur = it; updateProg();
+    if (!it) return finish();
+    const sameImg = W.pic && W.picId === it.img.id;
+    if (!sameImg) { setMsg("Loading image…"); try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load this image: " + errText(e)); return; } setMsg(""); }
+    viewBox(it.box, W.pic.bmp.width, W.pic.bmp.height, sameImg && animate);
+    // preload the next image
+    const nx = q.round.slice(i + 1).find(x => x.img.id !== it.img.id); if (nx) getImage(nx.img).catch(() => {});
+  }
+  async function answer(ans) {
+    const it = W.cur; if (!it || fixing) return;
+    if (ans === "off") { fixing = Object.assign({}, it.box); answers.hidden = true; fixRow.hidden = false; qtext.textContent = "Fix the box"; requestDraw(); return; }
+    await submit(it, ans, null);
+  }
+  async function submit(it, ans, fixed) {
+    const row = { image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id, answer: ans, fixed_box: fixed };
+    const { error } = await sb.from("votes").upsert(row, { onConflict: "image_id,target,box_id,profile_id" });
+    if (error) { toast("Couldn't save your answer: " + errText(error)); return; }
+    history.push(it); done++; show(idx + 1, true);
+  }
+  function saveFix() { const f = normBox(fixing); fixing = null; answers.hidden = false; fixRow.hidden = true; qtext.textContent = "Is the box in the middle a bat?";
+    submit(W.cur, "off", { x1: f.x1, y1: f.y1, x2: f.x2, y2: f.y2 }); }
+  function cancelFix() { fixing = null; answers.hidden = false; fixRow.hidden = true; qtext.textContent = "Is the box in the middle a bat?"; requestDraw(); }
+  async function undoLast() {
+    const it = history.pop(); if (!it) return;
+    await sb.from("votes").delete().match({ image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id });
+    done--; show(q.round.indexOf(it), true);
+  }
+  function finish() {
+    W.cur = null; requestDraw(); answers.hidden = true;
+    qtext.textContent = `Done — ${done} boxes checked. Thank you!`;
+    hint.replaceChildren(h("div", { class: "row", style: "justify-content:center" },
+      h("button", { class: "btn primary", type: "button", onclick: async () => { await loadSummary(); startQuickCheck(); } }, "Do another round"),
+      h("button", { class: "btn", type: "button", onclick: () => exitWork() }, "Back to datasets")));
+  }
+  if (!lsGet("roost:seenQuickHelp", false)) { quickHelp(); lsSet("roost:seenQuickHelp", true); }
+  await show(0, false);
+}
+function quickHelp() {
+  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Quick check" }),
+    h("p", { style: "margin:0", text: "You'll see the real image zoomed in on one box (white corners). Decide whether it shows a bat and press a button. The next box comes up straight away." }),
+    S.ds && S.ds.guidelines ? h("div", { class: "banner info", style: "white-space:pre-wrap", text: S.ds.guidelines }) : null,
+    h("div", { class: "keys" }, ...[["1 / B", "Bat"], ["2 / N", "Not a bat"], ["3 / U", "Not sure: only if you really can't tell"], ["4", "It's a bat but the box is in the wrong place: drag it, then Save fix"],
+      ["Backspace", "Undo your last answer"], ["W", "See the whole image"], ["Z", "Zoom back to the box"], ["O", "Show the other boxes"], ["C", "Contrast boost"], ["Wheel / pinch", "Zoom; drag to look around"]].flatMap(([a, b]) => [h("span", { class: "kbd", text: a }), h("span", { text: b })])),
+    h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: closeModal }, "Start"))));
+}
+function handles(b) { const mx = (b.x1 + b.x2) / 2, my = (b.y1 + b.y2) / 2; return [[b.x1, b.y1, "nw"], [mx, b.y1, "n"], [b.x2, b.y1, "ne"], [b.x2, my, "e"], [b.x2, b.y2, "se"], [mx, b.y2, "s"], [b.x1, b.y2, "sw"], [b.x1, my, "w"]]; }
+function hitHandle(b, sx, sy) { for (const [hx, hy, n] of handles(b)) if (Math.abs(hx * V.scale + V.ox - sx) <= 9 && Math.abs(hy * V.scale + V.oy - sy) <= 9) return n; return null; }
+
+// ================================================================== FIND MISSED BATS
+function areasOf(img) {
+  const w = img.width || 1, hh = img.height || 1;
+  const cols = clamp(Math.round(w / 480), 1, 6), rows = clamp(Math.round(hh / 400), 1, 6);
+  const out = []; for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) out.push({ i: r * cols + c, x1: c * w / cols, y1: r * hh / rows, x2: (c + 1) * w / cols, y2: (r + 1) * hh / rows });
+  return out;
+}
+async function startFindMissed() {
+  setLoadingPage("Loading…");
+  const { data: checks, error } = await sb.from("area_checks").select("id,image_id,area,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id);
+  if (error) { toast(errText(error)); return goHome(); }
+  const cnt = new Map(), mine = new Set(), finds = new Map();
+  for (const c of checks) { const k = c.image_id + "|" + c.area; cnt.set(k, (cnt.get(k) || 0) + 1); if (c.profile_id === S.me.id) mine.add(k);
+    if (!finds.has(c.image_id)) finds.set(c.image_id, []); for (const b of c.added || []) finds.get(c.image_id).push(Object.assign({ who: c.profile_id }, b)); }
+  const order = seededShuffle(S.images, S.me.id + "find");
+  const queue = [];
+  for (const im of order) for (const a of areasOf(im)) { const k = im.id + "|" + a.i; if (mine.has(k)) continue; queue.push({ img: im, area: a, n: cnt.get(k) || 0 }); }
+  queue.sort((a, b) => (a.n >= 2) - (b.n >= 2));   // areas nobody has finished twice first, image order kept
+  if (!queue.length) { toast("You've looked at every area. Thank you!"); return goHome(); }
+  const tapSize = batSize();
+
+  const ui = workShell("Find missed bats");
+  ui.stage.classList.add("tap");
+  const progTxt = h("span", { class: "mono small" });
+  const whole = h("button", { class: "btn sm", type: "button", title: "Whole image (W)" }, "Whole image");
+  const help = h("button", { class: "btn sm ghost", type: "button" }, "?");
+  const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
+  ui.bar.append(h("span", { class: "spacer" }), progTxt, whole, cBtn, bBtn, pSel, help);
+  let tapLabel = "BAT";
+  const asBat = h("button", { class: "btn", type: "button", "aria-pressed": "true" }, "Tap adds: Bat");
+  const asUnsure = h("button", { class: "btn", type: "button", "aria-pressed": "false" }, "Tap adds: Not sure");
+  const setTap = l => { tapLabel = l; asBat.setAttribute("aria-pressed", String(l === "BAT")); asUnsure.setAttribute("aria-pressed", String(l !== "BAT")); };
+  asBat.onclick = () => setTap("BAT"); asUnsure.onclick = () => setTap("AMBIGUOUS");
+  const count = h("span", { class: "small" });
+  const doneBtn = h("button", { class: "ans bat", type: "button", style: "padding:10px 18px" }, "Next area");
+  const undoBtn = h("button", { class: "btn", type: "button" }, "↶ Undo");
+  ui.foot.append(h("div", { class: "qtext", text: "Tap any bat that has no box yet." }),
+    h("div", { class: "row", style: "justify-content:center" }, asBat, asUnsure, undoBtn, count, doneBtn),
+    h("div", { class: "hint", text: "Existing boxes are shown so you don't add them twice. Tap a box you added to remove it. Enter / Space = next area." }));
+  let qi = 0, added = [], doneN = 0;
+  W = { pic: null,
+    overlay(x, cw, ch) {
+      const it = queue[qi]; if (!it || W.picId !== it.img.id) return; const a = it.area;
+      // dim outside the area
+      const ax = a.x1 * V.scale + V.ox, ay = a.y1 * V.scale + V.oy, aw = (a.x2 - a.x1) * V.scale, ah = (a.y2 - a.y1) * V.scale;
+      x.save(); x.fillStyle = "rgba(0,0,0,.55)"; x.beginPath(); x.rect(0, 0, cw, ch); x.rect(ax, ay, aw, ah); x.fill("evenodd"); x.restore();
+      x.save(); x.strokeStyle = "rgba(255,255,255,.6)"; x.setLineDash([6, 4]); x.strokeRect(ax, ay, aw, ah); x.restore();
+      for (const b of refBoxes(it.img)) if (isCheckable(b)) strokeBox(x, b, labelOf(b.label).color, { width: 1.5, alpha: .85 });
+      for (const b of finds.get(it.img.id) || []) if (b.who !== S.me.id) strokeBox(x, b, "#9EC5FF", { width: 1.5, dash: [3, 3] });
+      for (const b of added) strokeBox(x, b, labelOf(b.label).color, { width: 2.5, halo: true });
+    },
+    onResize() { const it = queue[qi]; if (it && W.pic) viewRect(pad(it.area, it.img), W.pic.bmp.width, W.pic.bmp.height, false); },
+    keys(e, k) { if (k === "enter" || k === " ") { nextArea(); return true; } if (k === "backspace") { undoAdd(); return true; } if (k === "w") { whole.click(); return true; } if (k === "c") { cBtn.click(); return true; } return false; },
+  };
+  const pad = (a, im) => ({ x1: Math.max(0, a.x1 - (a.x2 - a.x1) * .06), y1: Math.max(0, a.y1 - (a.y2 - a.y1) * .06), x2: Math.min(im.width, a.x2 + (a.x2 - a.x1) * .06), y2: Math.min(im.height, a.y2 + (a.y2 - a.y1) * .06) });
+  whole.onclick = () => { if (W.pic) viewFit(W.pic.bmp.width, W.pic.bmp.height, true); };
+  help.onclick = () => findHelp();
+  undoBtn.onclick = () => undoAdd();
+  doneBtn.onclick = () => nextArea();
+  const upd = () => { count.textContent = added.length ? `${added.length} added here` : "nothing added here"; progTxt.textContent = `area ${doneN + 1} · ${S.images.length} images`; doneBtn.textContent = added.length ? "Save & next area" : "Nothing missing · next"; };
+  function undoAdd() { added.pop(); upd(); requestDraw(); }
+  bindStage({
+    onTap(sx, sy) {
+      const it = queue[qi]; if (!it || !W.pic) return; const [ix, iy] = toImg(sx, sy);
+      if (ix < 0 || iy < 0 || ix > W.pic.bmp.width || iy > W.pic.bmp.height) return;
+      const hit = added.findIndex(b => ix >= b.x1 - 3 && ix <= b.x2 + 3 && iy >= b.y1 - 3 && iy <= b.y2 + 3);
+      if (hit >= 0) { added.splice(hit, 1); upd(); requestDraw(); return; }
+      const [px, py] = warmPeak(W.pic, ix, iy, Math.max(5, tapSize * 0.7));
+      const s = tapSize / 2;
+      added.push({ id: "f_" + uid8(), label: tapLabel, x1: clamp(px - s, 0, W.pic.bmp.width), y1: clamp(py - s, 0, W.pic.bmp.height), x2: clamp(px + s, 0, W.pic.bmp.width), y2: clamp(py + s, 0, W.pic.bmp.height) });
+      upd(); requestDraw();
+    },
+  });
+  async function show() {
+    const it = queue[qi]; added = []; upd();
+    if (!it) { W.pic = null; requestDraw(); ui.foot.replaceChildren(h("div", { class: "qtext", text: `All areas done — thank you!` }), h("div", { class: "row", style: "justify-content:center" }, h("button", { class: "btn primary", type: "button", onclick: () => exitWork() }, "Back to datasets"))); return; }
+    if (W.picId !== it.img.id) { setMsg("Loading image…"); try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load: " + errText(e)); return; } setMsg(""); viewFit(W.pic.bmp.width, W.pic.bmp.height, false); }
+    viewRect(pad(it.area, it.img), W.pic.bmp.width, W.pic.bmp.height, true);
+  }
+  async function nextArea() {
+    const it = queue[qi]; if (!it) return;
+    doneBtn.disabled = true;
+    const { error } = await sb.from("area_checks").upsert({ image_id: it.img.id, area: it.area.i, profile_id: S.me.id, added: added.map(b => ({ id: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })) }, { onConflict: "image_id,area,profile_id" });
+    doneBtn.disabled = false;
+    if (error) { toast("Couldn't save: " + errText(error)); return; }
+    if (added.length) { if (!finds.has(it.img.id)) finds.set(it.img.id, []); }
+    doneN++; qi++; show();
+  }
+  if (!lsGet("roost:seenFindHelp", false)) { findHelp(); lsSet("roost:seenFindHelp", true); }
+  show();
+}
+function findHelp() {
+  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Find missed bats" }),
+    h("p", { style: "margin:0", text: "You'll see one part of an image at a time; the rest is dimmed. Coloured boxes are bats someone already marked. If you see a bat without a box, tap it: a box appears on the warmest spot under your finger. When you've looked over the area, press Next area. If there's nothing to add, that's useful too." }),
+    S.ds && S.ds.guidelines ? h("div", { class: "banner info", style: "white-space:pre-wrap", text: S.ds.guidelines }) : null,
+    h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: closeModal }, "Start"))));
+}
+function warmPeak(pic, ix, iy, r) {
+  let d; try { d = pixels(pic); } catch { return [ix, iy]; }
+  const w = d.width, hh = d.height, px = d.data; let best = -1, bx = ix, by = iy;
+  const x0 = Math.max(1, Math.floor(ix - r)), x1 = Math.min(w - 2, Math.ceil(ix + r)), y0 = Math.max(1, Math.floor(iy - r)), y1 = Math.min(hh - 2, Math.ceil(iy + r));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    if ((x - ix) ** 2 + (y - iy) ** 2 > r * r) continue; let s = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const p = ((y + dy) * w + (x + dx)) * 4; s += px[p] + px[p + 1] + px[p + 2]; }
+    if (s > best) { best = s; bx = x + 0.5; by = y + 0.5; }
+  }
+  return [bx, by];
+}
+
+// ================================================================== DRAW BOXES (full editor)
+async function openDrawPicker() {
+  setLoadingPage("Loading…");
+  const { data: layers } = await sb.from("layers").select("id,image_id,profile_id,status,updated_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id);
+  const byImg = new Map(); for (const l of layers || []) { if (!byImg.has(l.image_id)) byImg.set(l.image_id, []); byImg.get(l.image_id).push(l); }
+  const main = $("#main"); main.replaceChildren(); document.body.classList.remove("working");
+  const page = h("div", { class: "page" }); main.append(page);
+  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Draw boxes · " + S.ds.name })));
+  page.append(h("div", { class: "small muted", text: "Pick an image. You can start from a blank image, or from someone's labels and correct them. Either way your version is saved separately." }));
+  const tbl = h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", { text: "Image" }), h("th", { text: "Your version" }), h("th", { text: "Other people's versions" }), h("th", { text: "" }))));
+  const tb = h("tbody"); tbl.append(tb);
+  for (const im of S.images) {
+    const ls = byImg.get(im.id) || []; const mine = ls.find(l => l.profile_id === S.me.id); const others = ls.filter(l => l.profile_id !== S.me.id);
+    tb.append(h("tr", null, h("td", { text: im.filename }),
+      h("td", null, mine ? h("span", { class: "chip " + (mine.status === "COMPLETE" ? "ok" : "warn"), text: mine.status === "COMPLETE" ? "done" : "in progress" }) : h("span", { class: "muted", text: "—" })),
+      h("td", { text: others.length ? others.map(l => personName(l.profile_id)).join(", ") : "—" }),
+      h("td", null, h("button", { class: "btn sm primary", type: "button", onclick: () => mine ? startEditor(im, null) : startChooser(im, others) }, mine ? "Continue" : "Open"))));
+  }
+  page.append(h("div", { class: "table-wrap" }, tbl));
+}
+function startChooser(im, others) {
+  const refN = refBoxes(im).filter(isCheckable).length;
+  const opt = (title, sub, fn) => h("button", { class: "task", type: "button", onclick: () => { closeModal(); fn(); } }, h("strong", { text: title }), h("span", { text: "›" }), h("span", { class: "muted", text: sub }));
+  openModal(h("div", { style: "display:grid;gap:10px" }, h("h2", { text: im.filename }),
+    opt("Start blank", "Label it yourself without seeing anyone's boxes.", () => startEditor(im, { from: "blank" })),
+    refN ? opt("Correct the main labels", `${refN} bat/unsure boxes to check and fix.`, () => startEditor(im, { from: "reference" })) : null,
+    ...others.map(l => opt(`Correct ${personName(l.profile_id)}'s labels`, "Start from their version.", () => startEditor(im, { from: l.profile_id, layerId: l.id }))),
+    h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
+}
+async function startEditor(im, start) {
+  let layer = null;
+  { const { data } = await sb.from("layers").select("*").eq("image_id", im.id).eq("profile_id", S.me.id).maybeSingle(); layer = data; }
+  let boxes = [], basedOn = "blank";
+  if (layer) { boxes = layer.boxes || []; basedOn = layer.based_on; }
+  else if (start.from === "reference") { boxes = refBoxes(im).filter(isCheckable).map(b => ({ id: b.id, src: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })); basedOn = "reference"; }
+  else if (start.layerId) { const { data } = await sb.from("layers").select("boxes").eq("id", start.layerId).maybeSingle(); boxes = ((data && data.boxes) || []).map(b => Object.assign({}, b, { src: b.id })); basedOn = start.from; }
+  const ui = workShell("Draw boxes · " + im.filename, { side: true });
+  ui.stage.classList.add("draw");
+  const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
+  const panBtn = h("button", { class: "btn sm", type: "button", "aria-pressed": "false", title: "Pan (for touch screens)" }, "Pan");
+  const fitBtn = h("button", { class: "btn sm", type: "button", title: "F" }, "Fit");
+  const showNon = h("button", { class: "btn sm", type: "button", "aria-pressed": "false" }, "Show non-bat");
+  const syncTxt = h("span", { class: "small muted" });
+  ui.bar.append(h("span", { class: "spacer" }), syncTxt, fitBtn, panBtn, showNon, cBtn, bBtn, pSel);
+  let sel = -1, undoS = [], redoS = [], dirty = false, saving = false, saveT = null, curLabel = "BAT", showNonBat = false, status = (layer && layer.status) || "IN_PROGRESS", draft = null;
+  const labs = labelsOf(S.ds);
+  const visible = b => showNonBat || labelOf(b.label).role !== "negative";
+  const side = ui.side;
+  const labelBox = h("div", { class: "labelbtns" });
+  const list = h("div", { class: "list", style: "max-height:30vh" });
+  const counts = h("div", { class: "small mono" });
+  const note = h("textarea", { rows: 2, placeholder: "Note about this image (optional)" }); note.value = (layer && layer.note) || "";
+  const finishBtn = h("button", { class: "btn primary", type: "button" }, "Mark done");
+  side.append(h("div", { class: "banner info small", text: basedOn === "blank" ? "Your own labels, starting blank." : basedOn === "reference" ? "Your corrected copy of the main labels. The originals don't change." : `Your corrected copy of ${personName(basedOn)}'s labels. Theirs don't change.` }),
+    h("div", { class: "eyebrow", text: "Class to draw" }), labelBox,
+    h("div", { class: "row" }, h("div", { class: "eyebrow", text: "Boxes" }), h("span", { class: "spacer" }), counts), list,
+    h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => undo() }, "Undo"), h("button", { class: "btn sm", type: "button", onclick: () => redo() }, "Redo"), h("button", { class: "btn sm danger", type: "button", onclick: () => del() }, "Delete")),
+    note, h("div", { class: "row" }, finishBtn,
+      S.me.is_admin ? h("button", { class: "btn sm", type: "button", onclick: () => makeReference() }, "Admin: make this the main labels") : null),
+    h("div", { class: "small muted", text: "Drag on the image to draw. Click a box to select it; drag it or its corners to adjust. B / A / N change the class. D deletes. Right-drag or Space-drag pans." }));
+  ui.foot.hidden = true;
+  const renderLabels = () => labelBox.replaceChildren(...labs.map((l, i) => h("button", { class: "labelbtn", type: "button", "aria-pressed": String(curLabel === l.key), onclick: () => setLabel(l.key) },
+    h("span", { class: "sw", style: `border-color:${l.color}` }), h("span", null, h("strong", { text: l.name }), l.hint ? h("div", { class: "small muted", text: l.hint }) : null), h("span", { class: "kbd", text: (l.hotkey || String(i + 1)).toUpperCase() }))));
+  const renderList = () => {
+    const c = {}; boxes.forEach(b => (c[b.label] = (c[b.label] || 0) + 1)); counts.textContent = labs.map(l => `${l.name}: ${c[l.key] || 0}`).join("  ");
+    list.replaceChildren(...boxes.map((b, i) => visible(b) ? h("button", { class: "li" + (i === sel ? " cur" : ""), type: "button", onclick: () => { sel = i; renderList(); viewBox(b, W.pic.bmp.width, W.pic.bmp.height, true, 10); } },
+      h("span", { class: "nm" }, h("span", { class: "sw", style: `border-color:${labelOf(b.label).color};margin-right:6px` }), labelOf(b.label).name, h("span", { class: "muted mono small", text: `  ${Math.round(b.x2 - b.x1)}×${Math.round(b.y2 - b.y1)}` })),
+      h("span", { class: "small muted", text: String(i + 1) })) : null));
+    syncTxt.textContent = saving ? "Saving…" : dirty ? "Unsaved" : "Saved";
+    finishBtn.textContent = status === "COMPLETE" ? "Done ✓ (reopen)" : "Mark done";
+  };
+  const pushUndo = () => { undoS.push(JSON.stringify(boxes)); if (undoS.length > 200) undoS.shift(); redoS = []; };
+  function changed() { dirty = true; renderList(); requestDraw(); clearTimeout(saveT); saveT = setTimeout(save, 1200); }
+  function undo() { if (!undoS.length) return; redoS.push(JSON.stringify(boxes)); boxes = JSON.parse(undoS.pop()); sel = -1; changed(); }
+  function redo() { if (!redoS.length) return; undoS.push(JSON.stringify(boxes)); boxes = JSON.parse(redoS.pop()); sel = -1; changed(); }
+  function del() { if (sel < 0) return; pushUndo(); boxes.splice(sel, 1); sel = -1; changed(); }
+  function setLabel(k) { curLabel = k; renderLabels(); if (sel >= 0 && boxes[sel].label !== k) { pushUndo(); boxes[sel].label = k; changed(); } }
+  async function save() {
+    clearTimeout(saveT); if (!dirty) return true; if (saving) { saveT = setTimeout(save, 800); return false; }
+    saving = true; renderList();
+    const body = { image_id: im.id, profile_id: S.me.id, based_on: basedOn, boxes: boxes.map(b => ({ id: b.id, src: b.src, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })), status, note: note.value, updated_at: new Date().toISOString() };
+    const { error } = await sb.from("layers").upsert(body, { onConflict: "image_id,profile_id" });
+    saving = false;
+    if (error) { lsSet("roost:draft:" + im.id, body); toast("Couldn't save — kept in this browser. " + errText(error)); renderList(); return false; }
+    dirty = false; renderList(); return true;
+  }
+  note.oninput = () => { dirty = true; clearTimeout(saveT); saveT = setTimeout(save, 1500); renderList(); };
+  finishBtn.onclick = async () => { status = status === "COMPLETE" ? "IN_PROGRESS" : "COMPLETE"; dirty = true; if (await save()) toast(status === "COMPLETE" ? "Marked done" : "Reopened"); };
+  async function makeReference() {
+    if (!S.me.is_admin) return;
+    const next = boxes.map(b => { const r = refBoxes(im).find(x => x.id === b.src); return r && !moved(r, b) ? Object.assign({}, r, { label: b.label }) : { id: b.src && r ? r.id : "n_" + uid8(), label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, conf: "HIGH", notes: "manual_box" }; });
+    const keepNeg = basedOn === "reference" || basedOn === "blank" ? refBoxes(im).filter(b => !isCheckable(b) && !boxes.some(x => x.src === b.id)) : [];
+    if (await writeReference(im, next.concat(keepNeg), "from editor")) toast("Main labels updated (previous version archived)");
+  }
+  panBtn.onclick = () => { W.panTool = !W.panTool; panBtn.setAttribute("aria-pressed", String(W.panTool)); };
+  fitBtn.onclick = () => viewFit(W.pic.bmp.width, W.pic.bmp.height, true);
+  showNon.onclick = () => { showNonBat = !showNonBat; showNon.setAttribute("aria-pressed", String(showNonBat)); renderList(); requestDraw(); };
+  W = { pic: null, panTool: false,
+    overlay(x) {
+      boxes.forEach((b, i) => { if (!visible(b)) return; const l = labelOf(b.label); strokeBox(x, b, l.color, { width: i === sel ? 3 : 2, halo: i === sel });
+        if (i === sel) for (const [hx, hy] of handles(b)) { const sx = hx * V.scale + V.ox, sy = hy * V.scale + V.oy; x.fillStyle = "#fff"; x.fillRect(sx - 4, sy - 4, 8, 8); } });
+      if (draft) strokeBox(x, normBox(draft), labelOf(curLabel).color, { dash: [5, 3] });
+    },
+    onResize() { requestDraw(); },
+    async beforeExit() { await save(); },
+    keys(e, k) {
+      const hk = labs.find(l => (l.hotkey || "") === k) || (/^[1-9]$/.test(k) ? labs[+k - 1] : null);
+      if (hk) { setLabel(hk.key); return true; }
+      if (k === "d" || k === "delete" || k === "backspace") { del(); return true; }
+      if ((e.ctrlKey || e.metaKey) && k === "z") { e.shiftKey ? redo() : undo(); return true; }
+      if ((e.ctrlKey || e.metaKey) && k === "y") { redo(); return true; }
+      if (k === "u") { undo(); return true; } if (k === "r") { redo(); return true; } if (k === "f") { fitBtn.click(); return true; } if (k === "c") { cBtn.click(); return true; }
+      if (k === "escape") { sel = -1; renderList(); requestDraw(); return true; }
+      return false;
+    },
+  };
+  bindStage({
+    onDown(sx, sy) {
+      const [ix, iy] = toImg(sx, sy); const sb_ = boxes[sel];
+      if (sb_) { const hn = hitHandle(sb_, sx, sy); if (hn) { pushUndo(); return { mode: "resize", hn }; }
+        if (ix >= sb_.x1 && ix <= sb_.x2 && iy >= sb_.y1 && iy <= sb_.y2) return { mode: "pending", hit: sel, start: [ix, iy], s: [sx, sy] }; }
+      let hit = -1, area = Infinity; boxes.forEach((b, i) => { if (visible(b) && ix >= b.x1 - 2 && ix <= b.x2 + 2 && iy >= b.y1 - 2 && iy <= b.y2 + 2) { const a = (b.x2 - b.x1) * (b.y2 - b.y1); if (a < area) { area = a; hit = i; } } });
+      return { mode: "pending", hit, start: [ix, iy], s: [sx, sy] };
+    },
+    onMove(sx, sy, g) {
+      let [ix, iy] = toImg(sx, sy); ix = clamp(ix, 0, W.pic.bmp.width); iy = clamp(iy, 0, W.pic.bmp.height);
+      if (g.mode === "pending") { if (Math.hypot(sx - g.s[0], sy - g.s[1]) < 4) return;
+        if (g.hit >= 0 && g.hit === sel) { pushUndo(); g.mode = "move"; g.orig = Object.assign({}, boxes[sel]); } else { g.mode = "draw"; } }
+      if (g.mode === "draw") { draft = { x1: g.start[0], y1: g.start[1], x2: ix, y2: iy }; }
+      else if (g.mode === "move") { const o = g.orig, dx = clamp(ix - g.start[0], -o.x1, W.pic.bmp.width - o.x2), dy = clamp(iy - g.start[1], -o.y1, W.pic.bmp.height - o.y2); Object.assign(boxes[sel], { x1: o.x1 + dx, x2: o.x2 + dx, y1: o.y1 + dy, y2: o.y2 + dy }); }
+      else if (g.mode === "resize") { const b = boxes[sel]; if (g.hn.includes("w")) b.x1 = ix; if (g.hn.includes("e")) b.x2 = ix; if (g.hn.includes("n")) b.y1 = iy; if (g.hn.includes("s")) b.y2 = iy; }
+      requestDraw();
+    },
+    onUp(sx, sy, g) {
+      if (g.mode === "pending") { sel = g.hit; renderList(); requestDraw(); return; }
+      if (g.mode === "draw") { const b = normBox(draft); draft = null; if (b.x2 - b.x1 >= 1 && b.y2 - b.y1 >= 1) { pushUndo(); boxes.push({ id: "n_" + uid8(), label: curLabel, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }); sel = boxes.length - 1; changed(); } else requestDraw(); return; }
+      if (g.mode === "move" || g.mode === "resize") { boxes[sel] = normBox(boxes[sel]); changed(); }
+    },
+    onTap(sx, sy) { const [ix, iy] = toImg(sx, sy); let hit = -1; boxes.forEach((b, i) => { if (visible(b) && ix >= b.x1 - 2 && ix <= b.x2 + 2 && iy >= b.y1 - 2 && iy <= b.y2 + 2) hit = i; }); sel = hit; renderList(); requestDraw(); },
+  });
+  renderLabels(); renderList();
+  setMsg("Loading image…");
+  try { W.pic = await getImage(im); } catch (e) { setMsg("Couldn't load: " + errText(e)); return; }
+  setMsg(""); viewFit(W.pic.bmp.width, W.pic.bmp.height, false);
+  if (!layer && start && start.from !== "blank") { dirty = true; save(); }
+}
+
+// ================================================================== ADMIN: reference writes
+async function writeReference(im, boxes, reason) {
+  const ref = im.reference || { version: 0, boxes: [] }; const v = ref.version || 0;
+  const clean = boxes.map(b => { const o = {}; for (const k of ["id", "aid", "label", "x1", "y1", "x2", "y2", "xc", "yc", "conf", "notes", "dec", "by"]) if (b[k] !== undefined) o[k] = b[k]; return o; });
+  if (ref.boxes && ref.boxes.length) {
+    const { error } = await sb.from("reference_history").insert({ image_id: im.id, version: v, status: ref.status, boxes: ref.boxes, reason, saved_by: S.me.id });
+    if (error) { toast("Couldn't archive: " + errText(error)); return false; }
+  }
+  const next = { version: v + 1, status: ref.status === "NONE" ? "IN_PROGRESS" : (ref.status || "COMPLETE"), boxes: clean, updatedAt: Date.now(), source: reason };
+  const { data, error } = await sb.from("images").update({ reference: next }).eq("id", im.id).eq("reference->>version", String(v)).select("id");
+  if (error) { toast("Couldn't save: " + errText(error)); return false; }
+  if (!data || !data.length) { toast("Someone else changed this image's labels just now. Reload and try again."); return false; }
+  im.reference = next; return true;
+}
+
+// ================================================================== ADMIN: results & decisions
+async function openResults() {
+  setLoadingPage("Loading results…");
+  await loadPeople();
+  const [{ data: checks }, { data: prog }] = await Promise.all([
+    sb.from("area_checks").select("id,image_id,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id),
+    sb.rpc("people_progress", { p_dataset: S.ds.id })]);
+  const groups = { confirmed: [], suggested: [], disputed: [], pending: [], decided: [] };
+  for (const im of S.images) for (const b of refBoxes(im)) if (isCheckable(b)) { const s = boxStatus(im, b); groups[s.st].push(Object.assign({ img: im, box: b }, s)); }
+  // cluster new finds per image
+  const finds = [];
+  const byImg = new Map(); for (const c of checks || []) for (const b of c.added || []) { if (!byImg.has(c.image_id)) byImg.set(c.image_id, []); byImg.get(c.image_id).push(Object.assign({ who: c.profile_id }, b)); }
+  for (const [imgId, list] of byImg) { const im = S.imgById.get(imgId); if (!im) continue; const ref = refBoxes(im).filter(isCheckable);
+    const clusters = []; for (const b of list) { if (ref.some(r => matches(r, b))) continue; const c = clusters.find(c => matches(c.members[0], b) && !c.members.some(m => m.who === b.who)); c ? c.members.push(b) : clusters.push({ members: [b] }); }
+    for (const c of clusters) { const med = k => { const s = c.members.map(m => m[k]).sort((a, b) => a - b); return s[s.length >> 1]; };
+      finds.push({ img: im, box: { id: "n_" + uid8(), label: c.members.filter(m => m.label === "BAT").length >= c.members.length / 2 ? "BAT" : "AMBIGUOUS", x1: med("x1"), y1: med("y1"), x2: med("x2"), y2: med("y2"), conf: "HIGH", notes: `found_by_${c.members.length}` }, n: c.members.length, who: c.members.map(m => m.who) }); } }
+  finds.sort((a, b) => b.n - a.n);
+  const main = $("#main"); main.replaceChildren(); document.body.classList.remove("working");
+  const page = h("div", { class: "page" }); main.append(page);
+  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Results · " + S.ds.name })));
+  const total = Object.values(groups).reduce((n, g) => n + g.length, 0);
+  const stat = (n, label, cls) => h("div", { class: "panel", style: "gap:2px" }, h("div", { class: "mono", style: "font-size:24px;font-weight:600", text: n }), h("div", { class: "small " + (cls || "muted"), text: label }));
+  page.append(h("div", { class: "cards", style: "grid-template-columns:repeat(auto-fill,minmax(150px,1fr))" },
+    stat(total, "bat / unsure boxes"), stat(groups.confirmed.length, "confirmed (everyone agreed with you)"), stat(groups.suggested.length, "suggested changes (everyone agreed on something else)"),
+    stat(groups.disputed.length, "disputed (people disagreed)"), stat(groups.pending.length, `waiting for ${VOTES_NEEDED} answers`), stat(groups.decided.length, "decided by you"), stat(finds.length, "possible missed bats")));
+  const task = (title, sub, n, fn) => h("button", { class: "task" + (n ? " main" : ""), type: "button", disabled: !n, onclick: fn }, h("strong", { text: `${title} (${n})` }), h("span", { text: "›" }), h("span", { class: "muted", text: sub }));
+  page.append(h("div", { class: "panel" }, h("strong", { text: "Your decisions" }),
+    task("Suggested changes", "Everyone who answered agreed, but not with your label. Accept or keep yours, one by one.", groups.suggested.length, () => startDecide("suggested", groups.suggested)),
+    task("Disputed boxes", "People disagreed. You make the call.", groups.disputed.length, () => startDecide("disputed", groups.disputed)),
+    task("Possible missed bats", "Bats people tapped that have no box in your labels. Most-found first.", finds.length, () => startDecide("finds", finds)),
+    groups.suggested.length ? h("button", { class: "btn sm", type: "button", onclick: () => acceptAllSuggested(groups.suggested) }, `Accept all ${groups.suggested.length} suggested changes at once`) : null));
+  const tbl = h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Person", "Quick answers", "Areas looked at", "Images drawn", "Last active"].map(t => h("th", { text: t })))));
+  const tb = h("tbody"); tbl.append(tb);
+  for (const p of prog || []) tb.append(h("tr", null, h("td", { text: p.name }), h("td", { class: "num", text: p.votes }), h("td", { class: "num", text: p.areas }), h("td", { class: "num", text: p.layers }), h("td", { text: p.last_active ? new Date(p.last_active).toLocaleString() : "—" })));
+  page.append(h("div", { class: "panel" }, h("strong", { text: "People" }), (prog || []).length ? h("div", { class: "table-wrap" }, tbl) : h("div", { class: "muted", text: "Nobody has answered yet. Share the link and the team code." })));
+  page.append(h("div", { class: "panel" }, h("strong", { text: "Export" }),
+    h("div", { class: "small muted", text: "Main labels come out in your desktop tool's format (one JSON bundle + all_annotations.csv). Unpack with code/collab_annotator/unpack_export.py. Answers and finds come as CSV." }),
+    h("div", { class: "row" }, h("button", { class: "btn primary sm", type: "button", onclick: exportReference }, "Download main labels"),
+      h("button", { class: "btn sm", type: "button", onclick: () => exportAnswers(checks || []) }, "Download all answers (CSV)"))));
+}
+async function acceptAllSuggested(list) {
+  const byImg = new Map(); for (const it of list) { if (!byImg.has(it.img.id)) byImg.set(it.img.id, []); byImg.get(it.img.id).push(it); }
+  let n = 0;
+  for (const [, items] of byImg) { const im = items[0].img; let boxes = refBoxes(im).map(b => Object.assign({}, b));
+    for (const it of items) { const i = boxes.findIndex(b => b.id === it.box.id); if (i < 0) continue; const lab = ANSWER_TO_LABEL[it.to];
+      if (!lab) boxes.splice(i, 1); else boxes[i] = Object.assign(boxes[i], { label: lab, dec: "changed" }); n++; }
+    if (!(await writeReference(im, boxes, "accept suggestions"))) return; }
+  toast(`${n} changes applied`); await loadSummary(); openResults();
+}
+async function startDecide(kind, items) {
+  const ui = workShell(kind === "finds" ? "Possible missed bats" : kind === "suggested" ? "Suggested changes" : "Disputed boxes");
+  const progTxt = h("span", { class: "mono small" });
+  const others = h("button", { class: "btn sm", type: "button", "aria-pressed": "false" }, "Other boxes");
+  const whole = h("button", { class: "btn sm", type: "button" }, "Whole image");
+  const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
+  ui.bar.append(h("span", { class: "spacer" }), progTxt, others, whole, cBtn, bBtn, pSel);
+  const info = h("div", { class: "qtext" }); const sub = h("div", { class: "hint" });
+  const btns = h("div", { class: "answers" });
+  ui.foot.append(info, sub, btns);
+  let i = 0, showOthers = false;
+  W = { pic: null, cur: null,
+    overlay(x) { const it = W.cur; if (!it || W.picId !== it.img.id) return; if (showOthers) for (const b of refBoxes(it.img)) if (b.id !== it.box.id && isCheckable(b)) strokeBox(x, b, labelOf(b.label).color, { width: 1, alpha: .7, dash: [3, 3] });
+      strokeBox(x, it.box, kind === "finds" ? "#9EC5FF" : labelOf(it.box.label).color, { width: 2, halo: true, brackets: true }); },
+    onResize() { if (W.cur && W.pic) viewBox(W.cur.box, W.pic.bmp.width, W.pic.bmp.height, false); },
+    keys(e, k) { const b = [...btns.querySelectorAll("button")][+k - 1]; if (b) { b.click(); return true; } if (k === "o") { others.click(); return true; } if (k === "w") { whole.click(); return true; } return false; },
+  };
+  others.onclick = () => { showOthers = !showOthers; others.setAttribute("aria-pressed", String(showOthers)); requestDraw(); };
+  whole.onclick = () => W.pic && viewFit(W.pic.bmp.width, W.pic.bmp.height, true);
+  bindStage({});
+  const voteLine = r => r ? `Answers: ${r.bat + r.off} bat${r.off ? ` (${r.off} said the box is off)` : ""} · ${r.not_bat} not a bat · ${r.unsure} not sure` : "";
+  async function apply(it, action) {
+    let boxes = refBoxes(it.img).map(b => Object.assign({}, b)); const k = boxes.findIndex(b => b.id === it.box.id);
+    if (action === "add") boxes.push(Object.assign({}, it.box, { dec: "added" }));
+    else if (action === "remove") { if (k >= 0) boxes.splice(k, 1); }
+    else if (k >= 0) { boxes[k].label = action; boxes[k].dec = boxes[k].label === it.box.label ? "kept" : "changed";
+      if (action === "BAT" && it.r && it.r.off) { const { data } = await sb.from("votes").select("fixed_box").match({ image_id: it.img.id, target: "ref", box_id: it.box.id, answer: "off" }).limit(1); const f = data && data[0] && data[0].fixed_box; if (f && fixBoxToo) { Object.assign(boxes[k], f); delete boxes[k].xc; delete boxes[k].yc; } } }
+    if (await writeReference(it.img, boxes, "decision")) { i++; show(); }
+  }
+  let fixBoxToo = false;
+  async function show() {
+    const it = items[i]; W.cur = it; progTxt.textContent = `${Math.min(i + 1, items.length)}/${items.length}`;
+    if (!it) { W.pic = null; requestDraw(); info.textContent = "All done here."; sub.textContent = ""; btns.replaceChildren(h("button", { class: "btn primary", type: "button", onclick: async () => { await loadSummary(); openResults(); } }, "Back to results")); return; }
+    if (W.picId !== it.img.id) { setMsg("Loading…"); try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg(errText(e)); return; } setMsg(""); }
+    viewBox(it.box, W.pic.bmp.width, W.pic.bmp.height, true);
+    const mk = (cls, label, action, extra) => h("button", { class: "ans " + cls, type: "button", onclick: () => { fixBoxToo = !!extra; apply(it, action); } }, label);
+    if (kind === "finds") {
+      info.textContent = `${it.n} ${it.n === 1 ? "person" : "people"} tapped a bat here that has no box`; sub.textContent = it.who.map(personName).join(", ");
+      const next = () => { i++; show(); };
+      btns.replaceChildren(mk("bat", "Add as Bat", "add"),
+        h("button", { class: "ans unsure", type: "button", onclick: () => { it.box.label = "AMBIGUOUS"; apply(it, "add"); } }, "Add as Not sure"),
+        h("button", { class: "ans no", type: "button", onclick: next }, "Not a bat"),
+        h("button", { class: "ans off", type: "button", onclick: next }, "Skip for now"));
+    } else {
+      info.textContent = `Your label: ${labelOf(it.box.label).name}` + (kind === "suggested" ? ` · everyone said: ${({ bat: "Bat", not_bat: "Not a bat", unsure: "Not sure" })[it.to]}` : "");
+      sub.textContent = voteLine(it.r);
+      btns.replaceChildren(mk("bat", "Bat", "BAT"), mk("no", "Remove (not a bat)", "remove"), mk("unsure", "Not sure", "AMBIGUOUS"),
+        it.r && it.r.off ? mk("off", "Bat + use fixed box", "BAT", true) : h("button", { class: "ans off", type: "button", onclick: () => { i++; show(); } }, "Skip"));
+    }
+  }
+  show();
+}
+
+// ================================================================== ADMIN: datasets, upload, import
+function datasetModal(ds) {
+  const isNew = !ds; ds = ds || { name: "", description: "", guidelines: "", labels: DEFAULT_LABELS };
+  const name = h("input", { type: "text", id: "dsName", value: ds.name, placeholder: "e.g. Thermal canopy frames" });
+  const desc = h("input", { type: "text", id: "dsDesc", value: ds.description || "" });
+  const guide = h("textarea", { id: "dsGuide", rows: 6, placeholder: "What counts as a bat? When to use Not sure?" }); guide.value = ds.guidelines || "";
+  const err = h("div", { class: "err" }); const go = h("button", { class: "btn primary", type: "button" }, isNew ? "Create" : "Save");
+  go.onclick = async () => { if (!name.value.trim()) { err.textContent = "Give it a name."; return; } go.disabled = true;
+    const body = { name: name.value.trim(), description: desc.value.trim(), guidelines: guide.value };
+    const { error } = isNew ? await sb.from("datasets").insert(body) : await sb.from("datasets").update(body).eq("id", ds.id);
+    if (error) { err.textContent = errText(error); go.disabled = false; return; } closeModal(); toast("Saved"); goHome(); };
+  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: isNew ? "New dataset" : "Dataset settings" }),
+    h("label", { class: "field" }, h("span", { text: "Name" }), name), h("label", { class: "field" }, h("span", { text: "Description" }), desc),
+    h("label", { class: "field" }, h("span", { text: "Guidelines shown to helpers" }), guide), err, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel"))));
+}
+function uploadModal() {
+  const files = h("input", { type: "file", multiple: true, accept: "image/*" });
+  const folder = h("input", { type: "file", multiple: true }); folder.setAttribute("webkitdirectory", "");
+  const shrink = h("input", { type: "checkbox", id: "upShrink", checked: true });
+  const status = h("div", { class: "small" }), bar = h("div", { class: "progress" }, h("i"));
+  const go = h("button", { class: "btn primary", type: "button" }, "Upload");
+  go.onclick = async () => {
+    const picked = [...files.files, ...folder.files].filter(f => /\.(jpe?g|png|webp|gif|bmp)$/i.test(f.name));
+    if (!picked.length) { status.textContent = "Pick image files or a folder."; return; }
+    go.disabled = true; const have = new Set(S.images.map(i => i.filename)); let ord = S.images.reduce((m, i) => Math.max(m, i.ord), 0);
+    const todo = picked.filter(f => !have.has(f.name)).sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }));
+    let done = 0; const failed = [];
+    for (const f of todo) {
+      try {
+        const bmp = await createImageBitmap(f); const w = bmp.width, hh = bmp.height; let blob = f, type = f.type;
+        if (!WEB_TYPES.includes(type) || f.size > 20 * 1048576 || (shrink.checked && f.size > 3 * 1048576)) {
+          const c = document.createElement("canvas"); c.width = w; c.height = hh; c.getContext("2d").drawImage(bmp, 0, 0);
+          blob = await new Promise(r => c.toBlob(r, "image/jpeg", 0.9)); type = "image/jpeg"; }
+        bmp.close && bmp.close();
+        const path = `${S.ds.id}/${Date.now().toString(36)}_${f.name.replace(/[^A-Za-z0-9_.-]/g, "_")}`;
+        const up = await sb.storage.from("images").upload(path, blob, { contentType: type, upsert: false }); if (up.error) throw up.error;
+        const ins = await sb.from("images").insert({ dataset_id: S.ds.id, filename: f.name, image_key: stem(f.name), storage_path: path, width: w, height: hh, ord: ++ord, bytes: blob.size }); if (ins.error) throw ins.error;
+      } catch (e) { failed.push(`${f.name}: ${errText(e)}`); }
+      done++; bar.firstChild.style.width = (100 * done / todo.length) + "%"; status.textContent = `${done} of ${todo.length}${failed.length ? `, ${failed.length} failed` : ""}`;
+    }
+    if (failed.length) status.append(h("pre", { class: "small", style: "white-space:pre-wrap", text: failed.join("\n") }));
+    go.disabled = false; go.textContent = "Upload more"; await loadDataset(S.ds);
+  };
+  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Add images to " + S.ds.name }),
+    h("div", { class: "small muted", text: "JPEG, PNG, WebP or BMP. Images keep their full size in pixels, so boxes line up with the originals. Files already in the dataset are skipped." }),
+    h("label", { class: "field" }, h("span", { text: "Pick files" }), files), h("label", { class: "field" }, h("span", { text: "…or a whole folder" }), folder),
+    h("label", { class: "row small", for: "upShrink" }, shrink, "Re-save photos over 3 MB as high-quality JPEG to fit the free storage (1 GB)"),
+    bar, status, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: () => { closeModal(); goHome(); } }, "Close"))));
+}
+function parseCsv(text) {
+  const rows = []; let row = [], f = "", q = false;
+  for (let i = 0; i < text.length; i++) { const c = text[i];
+    if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+    else if (c === '"') q = true; else if (c === ",") { row.push(f); f = ""; } else if (c === "\n") { row.push(f); rows.push(row); row = []; f = ""; } else if (c !== "\r") f += c; }
+  if (f || row.length) { row.push(f); rows.push(row); }
+  const head = rows.shift() || []; return rows.filter(r => r.length > 1).map(r => Object.fromEntries(head.map((k, i) => [k.trim(), r[i]])));
+}
+function fromAnn(a) { const b = { id: String(a.annotation_id || "n_" + uid8()), label: String(a.label || a.class_label || "BAT"), x1: +a.bbox_x1, y1: +a.bbox_y1, x2: +a.bbox_x2, y2: +a.bbox_y2, conf: a.confidence || "HIGH", notes: a.notes || "manual_box" };
+  if (a.x_center !== undefined && a.x_center !== "") b.xc = +a.x_center; if (a.y_center !== undefined && a.y_center !== "") b.yc = +a.y_center; return b; }
+function uniquify(boxes) { const seen = new Map(); for (const b of boxes) { const n = (seen.get(b.id) || 0) + 1; seen.set(b.id, n); if (n > 1) { b.aid = b.aid || b.id; b.id = `${b.id}~${n}`; } } return boxes; }
+function importModal() {
+  const inp = h("input", { type: "file", multiple: true, accept: ".json,.csv" }); const folder = h("input", { type: "file", multiple: true }); folder.setAttribute("webkitdirectory", "");
+  const out = h("div", { class: "small" }); const go = h("button", { class: "btn primary", type: "button", disabled: true }, "Import"); let parsed = {};
+  const scan = async () => { parsed = {};
+    for (const f of [...inp.files, ...folder.files]) { const t = await f.text();
+      if (/\.json$/i.test(f.name)) { try { const d = JSON.parse(t); for (const p of (Array.isArray(d.images) ? d.images : [d])) if (p && p.filename && Array.isArray(p.annotations)) parsed[p.filename] = { status: p.annotation_status || "COMPLETE", imageId: p.image_id, w: p.image_width, h: p.image_height, boxes: uniquify(p.annotations.map(fromAnn)) }; } catch {} }
+      else if (/\.csv$/i.test(f.name)) { for (const r of parseCsv(t)) if (r.filename) (parsed[r.filename] = parsed[r.filename] || { status: "COMPLETE", imageId: r.image_id, w: +r.image_width, h: +r.image_height, boxes: [] }).boxes.push(fromAnn(r)); } }
+    const hit = Object.keys(parsed).filter(n => S.images.some(i => i.filename === n));
+    out.textContent = `${hit.length} images matched, ${Object.keys(parsed).length - hit.length} label files without a matching image.`; go.disabled = !hit.length; };
+  inp.onchange = scan; folder.onchange = scan;
+  go.onclick = async () => { go.disabled = true; let n = 0;
+    for (const im of S.images) { const v = parsed[im.filename]; if (!v) continue;
+      if (v.w && v.h && v.w === im.height && v.h === im.width && im.width !== im.height) { await sb.from("images").update({ orient: "none", width: v.w, height: v.h }).eq("id", im.id); im.orient = "none"; im.width = v.w; im.height = v.h; }
+      if (v.imageId && v.imageId !== im.image_key) await sb.from("images").update({ image_key: v.imageId }).eq("id", im.id);
+      if (await writeReference(im, v.boxes, "import")) n++; out.textContent = `Imported ${n}…`; }
+    out.textContent = `Imported labels for ${n} images.`; await loadDataset(S.ds); };
+  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Import labels" }),
+    h("div", { class: "small muted", text: "Per-image JSON files from the desktop annotator (annotations/*.json) or a CSV with filename, label and bbox_x1…bbox_y2. Matched by file name; they become the main labels people check." }),
+    h("label", { class: "field" }, h("span", { text: "Files" }), inp), h("label", { class: "field" }, h("span", { text: "…or the annotations folder" }), folder), out,
+    h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: () => { closeModal(); goHome(); } }, "Close"))));
+}
+
+// ================================================================== EXPORT
+function csvEsc(v) { const s = v == null ? "" : String(v); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }
+function toCsv(rows, fields) { return [fields.join(","), ...rows.map(r => fields.map(f => csvEsc(r[f])).join(","))].join("\n") + "\n"; }
+function download(name, text, type) { const a = h("a", { href: URL.createObjectURL(new Blob([text], { type })), download: name }); document.body.append(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000); }
+const stamp = () => new Date().toISOString().slice(0, 16).replace(/[:T]/g, "");
+function payloadFor(im) {
+  const ref = im.reference || {}; const imageId = im.image_key || stem(im.filename), cnt = {};
+  return { image_id: imageId, filename: im.filename, image_width: im.width, image_height: im.height, annotation_version: "2.0-boxes", annotation_status: ref.status === "NONE" ? "NOT_STARTED" : (ref.status || "IN_PROGRESS"),
+    annotations: (ref.boxes || []).map(b => { let id = b.aid || b.id; if (!id || /^(n_|f_)/.test(id)) { cnt[b.label] = (cnt[b.label] || 0) + 1; id = `${imageId}_${b.label}_c${String(cnt[b.label]).padStart(3, "0")}`; }
+      return { annotation_id: id, label: b.label, class_label: b.label, x_center: b.xc !== undefined ? b.xc : (b.x1 + b.x2) / 2, y_center: b.yc !== undefined ? b.yc : (b.y1 + b.y2) / 2, bbox_x1: b.x1, bbox_y1: b.y1, bbox_x2: b.x2, bbox_y2: b.y2, confidence: b.conf || "HIGH", notes: b.notes || "manual_box" }; }) };
+}
+function exportReference() {
+  const payloads = S.images.map(payloadFor);
+  const rows = []; for (const p of payloads) for (const a of p.annotations) rows.push({ image_id: p.image_id, filename: p.filename, annotation_id: a.annotation_id, bat_id: a.label === "BAT" ? a.annotation_id : "", label: a.label, class_label: a.label, visibility: a.label,
+    x_center: a.x_center, y_center: a.y_center, bbox_x1: a.bbox_x1, bbox_y1: a.bbox_y1, bbox_x2: a.bbox_x2, bbox_y2: a.bbox_y2, bbox_width: a.bbox_x2 - a.bbox_x1, bbox_height: a.bbox_y2 - a.bbox_y1, image_width: p.image_width, image_height: p.image_height, confidence: a.confidence, notes: a.notes });
+  const base = `${S.ds.name.replace(/[^A-Za-z0-9]+/g, "-")}_main_labels_${stamp()}`;
+  download(base + ".json", JSON.stringify({ kind: "roost-reference-export", dataset: S.ds.name, exported_at: new Date().toISOString(), versions: Object.fromEntries(S.images.map(i => [i.filename, (i.reference || {}).version || 0])), images: payloads }, null, 1), "application/json");
+  setTimeout(() => download(base + "_all_annotations.csv", toCsv(rows, CSV_FIELDS), "text/csv"), 400);
+}
+async function exportAnswers(checks) {
+  const { data: votes } = await sb.from("votes").select("image_id,target,box_id,profile_id,answer,fixed_box,created_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id);
+  const rows = (votes || []).map(v => { const im = S.imgById.get(v.image_id) || {}; const b = refBoxes(im).find(x => x.id === v.box_id) || {};
+    return { filename: im.filename, box_id: b.aid || v.box_id, label_at_export: b.label || "(removed)", person: personName(v.profile_id), answer: v.answer, fixed_box: v.fixed_box ? [v.fixed_box.x1, v.fixed_box.y1, v.fixed_box.x2, v.fixed_box.y2].map(n => n.toFixed(2)).join(" ") : "", answered_at: v.created_at }; });
+  const frows = []; for (const c of checks) for (const b of c.added || []) { const im = S.imgById.get(c.image_id) || {}; frows.push({ filename: im.filename, person: personName(c.profile_id), label: b.label, x1: b.x1.toFixed(2), y1: b.y1.toFixed(2), x2: b.x2.toFixed(2), y2: b.y2.toFixed(2) }); }
+  const base = `${S.ds.name.replace(/[^A-Za-z0-9]+/g, "-")}_${stamp()}`;
+  download(base + "_quick_answers.csv", toCsv(rows, ["filename", "box_id", "label_at_export", "person", "answer", "fixed_box", "answered_at"]), "text/csv");
+  if (frows.length) setTimeout(() => download(base + "_missed_bat_taps.csv", toCsv(frows, ["filename", "person", "label", "x1", "y1", "x2", "y2"]), "text/csv"), 400);
+}
+
+// ------------------------------------------------------------------ misc
+function setLoadingPage(t) { document.body.classList.remove("working"); const main = $("#main"); main.replaceChildren(h("div", { class: "page" }, h("div", { class: "muted", text: t }))); }
+function onKey(e) {
+  const tag = (e.target && e.target.tagName) || "";
+  if (/INPUT|TEXTAREA|SELECT/.test(tag)) return;
+  if (modalOpen()) { if (e.key === "Escape") closeModal(); return; }
+  if (e.key === " " && W && !W.keys) { spaceDown = true; }
+  if (!W || !W.keys) return;
+  const k = e.key.toLowerCase();
+  if (k === " " && W.keys(e, " ")) { e.preventDefault(); return; }
+  if (k === " ") { spaceDown = true; e.preventDefault(); return; }
+  if (k === "+" || k === "=") { const [cw, ch] = stageSize(); zoomAt(V.scale * 1.3, cw / 2, ch / 2); return; }
+  if (k === "-") { const [cw, ch] = stageSize(); zoomAt(V.scale / 1.3, cw / 2, ch / 2); return; }
+  if (W.keys(e, k)) e.preventDefault();
+}
+window.addEventListener("beforeunload", () => { if (W && W.beforeExit) W.beforeExit(); });
+boot().catch(e => { $("#main").replaceChildren(h("div", { class: "page" }, h("div", { class: "err", text: "Something went wrong starting up: " + errText(e) }))); });
+</script>
+</body>
+</html>
