@@ -45,6 +45,10 @@ label.field { display: grid; gap: 5px; } label.field > span { font-size: 13px; f
 .banner { padding: 9px 12px; border-radius: 8px; background: var(--accent-soft); border: 1px solid var(--accent); font-size: 14px; }
 .banner.info { background: var(--panel-2); border-color: var(--line); }
 .err { color: var(--bad); font-size: 14px; }
+.err:empty { display: none; }
+.seg { display: grid; grid-template-columns: 1fr 1fr; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.seg button { border: 0; background: var(--panel-2); padding: 9px; cursor: pointer; font-weight: 600; }
+.seg button[aria-pressed="true"] { background: var(--accent); color: var(--accent-ink); }
 .table-wrap { overflow-x: auto; }
 table.t { border-collapse: collapse; width: 100%; font-size: 14px; }
 table.t th, table.t td { text-align: left; padding: 6px 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
@@ -226,48 +230,72 @@ function renderWho() {
   const w = $("#who"); w.replaceChildren();
   if (!S.me) return;
   w.append(h("span", { class: "row", style: "gap:8px" }, h("span", { text: S.me.name }), S.me.is_admin ? h("span", { class: "chip acc", text: "Admin" }) : null,
-    h("button", { class: "btn sm ghost", type: "button", onclick: switchPerson }, "Switch person")));
+    h("button", { class: "btn sm ghost", type: "button", onclick: logOut }, "Log out")));
 }
-async function switchPerson() { await sb.auth.signOut(); S.me = null; bitmapCache.clear(); renderWho(); renderJoin(); }
+async function logOut() {
+  if (W && W.beforeExit) { try { await W.beforeExit(); } catch {} }
+  W = null; await sb.auth.signOut(); S.me = null; bitmapCache.clear(); renderWho(); renderJoin("login");
+}
 
-function renderJoin() {
+// Log in (username + PIN) or sign up (team code + new username + PIN). No email, no password.
+function renderJoin(tab) {
   document.body.classList.remove("working");
   const main = $("#main"); main.replaceChildren();
-  const saved = lsGet("roost:join", {});
-  const name = h("input", { type: "text", id: "jName", autocomplete: "nickname", maxlength: 40, placeholder: "e.g. Priya", value: saved.name || "" });
-  const pin = h("input", { type: "password", id: "jPin", inputmode: "numeric", maxlength: 4, placeholder: "4 digits", autocomplete: "off" });
-  const team = h("input", { type: "text", id: "jTeam", placeholder: "from the person who sent you the link", value: saved.team || new URLSearchParams(location.search).get("team") || "", autocomplete: "off" });
+  const saved = lsGet("roost:login", {});
+  tab = tab || (saved.username ? "login" : "signup");
   const err = h("div", { class: "err", role: "alert" });
-  const go = h("button", { class: "btn primary", type: "submit" }, "Start");
-  const form = h("form", { class: "panel" },
-    h("label", { class: "field" }, h("span", { text: "Your name" }), name),
-    h("label", { class: "field" }, h("span", { text: "Pick a 4-digit PIN" }), pin, h("span", { class: "small muted", style: "font-weight:400", text: "Any 4 digits. Use the same name and PIN if you come back on another phone or computer." })),
-    h("label", { class: "field" }, h("span", { text: "Team code" }), team),
-    err, h("div", { class: "row" }, go));
+  const user = h("input", { type: "text", id: "jUser", autocomplete: "username", maxlength: 24, autocapitalize: "none", spellcheck: "false", placeholder: tab === "signup" ? "e.g. priya_k" : "", value: tab === "login" ? (saved.username || "") : "" });
+  const pin = h("input", { type: "password", id: "jPin", inputmode: "numeric", pattern: "[0-9]*", maxlength: 4, placeholder: "4 digits", autocomplete: tab === "signup" ? "new-password" : "current-password" });
+  const pin2 = h("input", { type: "password", id: "jPin2", inputmode: "numeric", pattern: "[0-9]*", maxlength: 4, placeholder: "type it again", autocomplete: "new-password" });
+  const team = h("input", { type: "text", id: "jTeam", autocomplete: "off", autocapitalize: "none", placeholder: "from the person who invited you", value: new URLSearchParams(location.search).get("team") || "" });
+  const go = h("button", { class: "btn primary", type: "submit" }, tab === "signup" ? "Create my account" : "Log in");
+  const tabs = h("div", { class: "seg", role: "tablist" },
+    h("button", { type: "button", role: "tab", "aria-selected": String(tab === "login"), "aria-pressed": String(tab === "login"), onclick: () => renderJoin("login") }, "Log in"),
+    h("button", { type: "button", role: "tab", "aria-selected": String(tab === "signup"), "aria-pressed": String(tab === "signup"), onclick: () => renderJoin("signup") }, "Sign up"));
+  const form = h("form", { class: "panel" }, tabs,
+    h("label", { class: "field" }, h("span", { text: "Username" }), user,
+      tab === "signup" ? h("span", { class: "small muted", style: "font-weight:400", text: "3–24 letters, numbers, dots, dashes or underscores." }) : null),
+    h("label", { class: "field" }, h("span", { text: tab === "signup" ? "Choose a 4-digit PIN" : "PIN" }), pin,
+      tab === "signup" ? h("span", { class: "small muted", style: "font-weight:400", text: "You'll use this username and PIN to log in, on any phone or computer." }) : null),
+    tab === "signup" ? h("label", { class: "field" }, h("span", { text: "Repeat the PIN" }), pin2) : null,
+    tab === "signup" ? h("label", { class: "field" }, h("span", { text: "Team code" }), team) : null,
+    err, h("div", { class: "row" }, go,
+      h("span", { class: "small muted", text: tab === "signup" ? "Already have an account?" : "New here?" }),
+      h("button", { class: "btn sm ghost", type: "button", onclick: () => renderJoin(tab === "signup" ? "login" : "signup") }, tab === "signup" ? "Log in" : "Sign up")));
   form.addEventListener("submit", async e => {
     e.preventDefault(); err.textContent = "";
-    if (name.value.trim().length < 2) { err.textContent = "Please type your name."; return; }
-    if (!/^\d{4}$/.test(pin.value)) { err.textContent = "The PIN must be exactly 4 digits."; return; }
-    if (!team.value.trim()) { err.textContent = "Please type the team code."; return; }
-    go.disabled = true; go.textContent = "Starting…";
+    const u = user.value.trim();
+    if (!/^[A-Za-z0-9._-]{3,24}$/.test(u)) { err.textContent = tab === "signup" ? "Usernames are 3–24 letters, numbers, dots, dashes or underscores (no spaces)." : "Please type your username."; return; }
+    if (!/^\d{4}$/.test(pin.value)) { err.textContent = "The PIN is exactly 4 digits."; return; }
+    if (tab === "signup" && pin.value !== pin2.value) { err.textContent = "The two PINs don't match."; return; }
+    if (tab === "signup" && !team.value.trim()) { err.textContent = "Please type the team code you were given."; return; }
+    go.disabled = true; const label = go.textContent; go.textContent = "One moment…";
     try {
-      let { data: s } = await sb.auth.getSession();
+      const { data: s } = await sb.auth.getSession();
       if (!s.session) { const r = await sb.auth.signInAnonymously(); if (r.error) throw r.error; }
-      const { data, error } = await sb.rpc("join_team", { p_team_code: team.value.trim(), p_name: name.value.trim(), p_pin: pin.value });
+      const { data, error } = tab === "signup"
+        ? await sb.rpc("sign_up", { p_team_code: team.value.trim(), p_username: u, p_pin: pin.value })
+        : await sb.rpc("log_in", { p_username: u, p_pin: pin.value });
       if (error) throw error;
       if (data.error) {
-        err.textContent = { wrong_team_code: "That team code isn't right. Check the message you were sent.", name_taken: "Someone already uses this name with a different PIN. If it's you, type your PIN again; otherwise add your surname.",
-          locked: "Too many wrong PINs for this name. Wait 15 minutes and try again.", bad_name: "Please use 2–40 characters for your name.", bad_pin: "The PIN must be exactly 4 digits." }[data.error] || data.error;
-        go.disabled = false; go.textContent = "Start"; return;
+        err.textContent = { wrong_team_code: "That team code isn't right. Check the message you were sent.",
+          username_taken: "That username is taken. If it's yours, use Log in instead; otherwise pick another.",
+          wrong_login: "Username or PIN is wrong. Check both and try again.",
+          locked: "Too many wrong PINs for this username. Wait 15 minutes, then try again.",
+          bad_username: "Usernames are 3–24 letters, numbers, dots, dashes or underscores.", bad_pin: "The PIN is exactly 4 digits." }[data.error] || data.error;
+        go.disabled = false; go.textContent = label; return;
       }
-      lsSet("roost:join", { name: name.value.trim(), team: team.value.trim() });
+      lsSet("roost:login", { username: data.name });
       S.me = data; goHome();
-    } catch (ex) { err.textContent = "Couldn't connect: " + errText(ex); go.disabled = false; go.textContent = "Start"; }
+    } catch (ex) {
+      err.textContent = /rate limit|too many/i.test(errText(ex)) ? "Too many sign-ins from this network right now. Please try again in a few minutes." : "Couldn't connect: " + errText(ex);
+      go.disabled = false; go.textContent = label;
+    }
   });
   main.append(h("div", { class: "page join" },
     h("div", { class: "hero" }, h("h1", { text: "Help spot bats in thermal images" }),
-      h("p", { text: "No account needed. Type your name, choose a PIN, and enter the team code you were given." })), form));
-  name.focus();
+      h("p", { text: tab === "signup" ? "Create an account with a username and a 4-digit PIN. You need the team code from the person who invited you." : "Log in with your username and PIN." })), form));
+  (tab === "login" && user.value ? pin : user).focus();
 }
 
 // ------------------------------------------------------------------ data
@@ -328,7 +356,10 @@ async function getImage(img) {
   const c = document.createElement("canvas"); c.width = 64; c.height = 64; const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(bmp, 0, 0, 64, 64);
   let gray = false; try { const d = x.getImageData(0, 0, 64, 64).data; let m = 0; for (let k = 0; k < d.length; k += 4) m = Math.max(m, Math.abs(d[k] - d[k + 1]), Math.abs(d[k + 1] - d[k + 2])); gray = m < 12; } catch {}
   const v = { bmp, gray, data: null, display: bmp, adjKey: "" };
-  bitmapCache.set(key, v); while (bitmapCache.size > 8) { const k0 = bitmapCache.keys().next().value; bitmapCache.delete(k0); }
+  bitmapCache.set(key, v);
+  // keep memory bounded (phones): at most ~40 megapixels of decoded images, never fewer than the current one
+  const px = () => [...bitmapCache.values()].reduce((n, e) => n + e.bmp.width * e.bmp.height, 0);
+  while (bitmapCache.size > 1 && (bitmapCache.size > 8 || px() > 40e6)) { const k0 = bitmapCache.keys().next().value; const old = bitmapCache.get(k0); bitmapCache.delete(k0); if (W && W.pic === old) { bitmapCache.set(k0, old); break; } }
   return v;
 }
 function pixels(v) {
@@ -492,7 +523,6 @@ async function goHome() {
   const page = h("div", { class: "page" }); main.append(page);
   page.append(h("div", { class: "hero" }, h("h1", { text: `Hi ${S.me.name}` }),
     h("p", { text: "Pick a dataset and a task. Everything you do is saved as your own answers; nobody's labels get overwritten." })));
-  if (!S.me.is_admin) page.append(h("div", { class: "row small" }, h("button", { class: "btn sm ghost", type: "button", onclick: adminCodeModal }, "I'm the admin")));
   const holder = h("div", { class: "cards" }, h("div", { class: "muted", text: "Loading datasets…" })); page.append(holder);
   try { await loadDatasets(); await loadPeople(); } catch (e) { holder.replaceChildren(h("div", { class: "err", text: "Couldn't load datasets: " + errText(e) })); return; }
   holder.replaceChildren();
@@ -504,6 +534,7 @@ async function goHome() {
     h("div", null, h("b", { text: "Quick check: " }), "you are shown one box at a time on the real image and answer Bat / Not a bat / Not sure. About 2 seconds each."),
     h("div", null, h("b", { text: "Find missed bats: " }), "you look over one part of an image at a time and tap any bat that has no box."),
     h("div", null, h("b", { text: "Draw boxes: " }), "the full editor. Label an image yourself, or start from someone's labels and correct them. Your copy is saved separately.")));
+  if (!S.me.is_admin) page.append(h("div", { class: "row small" }, h("button", { class: "btn sm ghost", type: "button", onclick: adminCodeModal }, "Project admin? Unlock admin tools")));
 }
 async function datasetCard(ds) {
   S.ds = ds;
@@ -534,11 +565,14 @@ async function datasetCard(ds) {
 }
 function adminCodeModal() {
   const code = h("input", { type: "password", id: "admCode", autocomplete: "off" }); const err = h("div", { class: "err" });
-  const go = h("button", { class: "btn primary", type: "button" }, "Unlock admin");
-  go.onclick = async () => { go.disabled = true; const { data, error } = await sb.rpc("claim_admin", { p_code: code.value });
+  const go = h("button", { class: "btn primary", type: "submit" }, "Unlock admin");
+  const form = h("form", { style: "display:grid;gap:12px" }, h("h2", { text: "Admin" }),
+    h("div", { class: "small muted", text: "Only for the person who runs this project. Type the admin code once; your account keeps admin rights on every device." }),
+    code, err, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
+  form.addEventListener("submit", async e => { e.preventDefault(); go.disabled = true; const { data, error } = await sb.rpc("claim_admin", { p_code: code.value });
     if (error || (data && data.error)) { err.textContent = "That code isn't right."; go.disabled = false; return; }
-    S.me.is_admin = true; closeModal(); toast("Admin tools unlocked"); goHome(); };
-  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Admin" }), h("div", { class: "small muted", text: "Type the admin code once on this device." }), code, err, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel"))));
+    S.me.is_admin = true; closeModal(); toast("Admin tools unlocked"); goHome(); });
+  openModal(form);
 }
 
 // ================================================================== QUICK CHECK
@@ -579,7 +613,8 @@ async function startQuickCheck() {
   ui.foot.append(qtext, answers, fixRow, hint);
   ui.stage.classList.remove("draw");
 
-  let idx = 0, done = 0, history = [], showOthers = false, fixing = null;
+  let idx = 0, done = 0, history = [], showOthers = false, fixing = null, busy = false, finished = false;
+  const hintText = hint.textContent;
   const total = q.round.length;
   const updateProg = () => { prog.firstChild.style.width = (100 * done / total) + "%"; progTxt.textContent = `${done}/${total}`; back.disabled = !history.length; };
   W = { pic: null, cur: null, panTool: false,
@@ -592,7 +627,7 @@ async function startQuickCheck() {
     },
     onResize() { if (W.cur && W.pic && !fixing) viewBox(W.cur.box, W.pic.bmp.width, W.pic.bmp.height, false); },
     keys(e, k) {
-      if (fixing) { if (k === "enter") saveFix(); if (k === "escape") cancelFix(); return true; }
+      if (fixing) { if (k === "enter") saveFix(); else if (k === "escape") cancelFix(); else return false; return true; }
       if (k === "1" || k === "b") answer("bat"); else if (k === "2" || k === "n") answer("not_bat"); else if (k === "3" || k === "u") answer("unsure"); else if (k === "4") answer("off");
       else if (k === "backspace") undoLast(); else if (k === "o") toggleOthers(); else if (k === "w" || k === "f") showWhole(); else if (k === "z") zoomBack(); else if (k === "c") cBtn.click(); else return false;
       return true;
@@ -614,33 +649,40 @@ async function startQuickCheck() {
   async function show(i, animate) {
     idx = i; const it = q.round[i]; W.cur = it; updateProg();
     if (!it) return finish();
+    if (finished) { finished = false; answers.hidden = false; qtext.textContent = "Is the box in the middle a bat?"; hint.replaceChildren(hintText); }
     const sameImg = W.pic && W.picId === it.img.id;
-    if (!sameImg) { setMsg("Loading image…"); try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load this image: " + errText(e)); return; } setMsg(""); }
+    if (!sameImg) { setMsg("Loading image…"); W.picId = null; try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load this image: " + errText(e)); return; } setMsg(""); }
+    if (W.cur !== it) return;   // the person moved on while this image was loading
     viewBox(it.box, W.pic.bmp.width, W.pic.bmp.height, sameImg && animate);
     // preload the next image
     const nx = q.round.slice(i + 1).find(x => x.img.id !== it.img.id); if (nx) getImage(nx.img).catch(() => {});
   }
   async function answer(ans) {
-    const it = W.cur; if (!it || fixing) return;
+    const it = W.cur; if (!it || fixing || busy || W.picId !== it.img.id) return;   // never answer a box that isn't on screen yet
     if (ans === "off") { fixing = Object.assign({}, it.box); answers.hidden = true; fixRow.hidden = false; qtext.textContent = "Fix the box"; requestDraw(); return; }
     await submit(it, ans, null);
   }
   async function submit(it, ans, fixed) {
+    if (busy) return; busy = true;
     const row = { image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id, answer: ans, fixed_box: fixed };
     const { error } = await sb.from("votes").upsert(row, { onConflict: "image_id,target,box_id,profile_id" });
+    busy = false;
     if (error) { toast("Couldn't save your answer: " + errText(error)); return; }
-    history.push(it); done++; show(idx + 1, true);
+    if (!history.includes(it)) { history.push(it); done++; }
+    show(idx + 1, true);
   }
   function saveFix() { const f = normBox(fixing); fixing = null; answers.hidden = false; fixRow.hidden = true; qtext.textContent = "Is the box in the middle a bat?";
     submit(W.cur, "off", { x1: f.x1, y1: f.y1, x2: f.x2, y2: f.y2 }); }
   function cancelFix() { fixing = null; answers.hidden = false; fixRow.hidden = true; qtext.textContent = "Is the box in the middle a bat?"; requestDraw(); }
   async function undoLast() {
-    const it = history.pop(); if (!it) return;
-    await sb.from("votes").delete().match({ image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id });
+    if (busy || fixing) return; const it = history.pop(); if (!it) return; busy = true;
+    const { error } = await sb.from("votes").delete().match({ image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id });
+    busy = false;
+    if (error) { history.push(it); toast("Couldn't undo: " + errText(error)); return; }
     done--; show(q.round.indexOf(it), true);
   }
   function finish() {
-    W.cur = null; requestDraw(); answers.hidden = true;
+    finished = true; W.cur = null; requestDraw(); answers.hidden = true;
     qtext.textContent = `Done — ${done} boxes checked. Thank you!`;
     hint.replaceChildren(h("div", { class: "row", style: "justify-content:center" },
       h("button", { class: "btn primary", type: "button", onclick: async () => { await loadSummary(); startQuickCheck(); } }, "Do another round"),
@@ -664,109 +706,189 @@ function hitHandle(b, sx, sy) { for (const [hx, hy, n] of handles(b)) if (Math.a
 function areasOf(img) {
   const w = img.width || 1, hh = img.height || 1;
   const cols = clamp(Math.round(w / 480), 1, 6), rows = clamp(Math.round(hh / 400), 1, 6);
-  const out = []; for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) out.push({ i: r * cols + c, x1: c * w / cols, y1: r * hh / rows, x2: (c + 1) * w / cols, y2: (r + 1) * hh / rows });
+  const out = []; for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) out.push({ i: r * cols + c, n: rows * cols, x1: c * w / cols, y1: r * hh / rows, x2: (c + 1) * w / cols, y2: (r + 1) * hh / rows });
   return out;
 }
 async function startFindMissed() {
   setLoadingPage("Loading…");
   const { data: checks, error } = await sb.from("area_checks").select("id,image_id,area,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id);
   if (error) { toast(errText(error)); return goHome(); }
-  const cnt = new Map(), mine = new Set(), finds = new Map();
-  for (const c of checks) { const k = c.image_id + "|" + c.area; cnt.set(k, (cnt.get(k) || 0) + 1); if (c.profile_id === S.me.id) mine.add(k);
-    if (!finds.has(c.image_id)) finds.set(c.image_id, []); for (const b of c.added || []) finds.get(c.image_id).push(Object.assign({ who: c.profile_id }, b)); }
-  const order = seededShuffle(S.images, S.me.id + "find");
+  const cnt = new Map(), mine = new Map(), finds = new Map();
+  for (const c of checks) { const k = c.image_id + "|" + c.area; cnt.set(k, (cnt.get(k) || 0) + 1);
+    if (c.profile_id === S.me.id) mine.set(k, c.added || []);
+    else { if (!finds.has(c.image_id)) finds.set(c.image_id, []); for (const b of c.added || []) finds.get(c.image_id).push(b); } }
+  const imgOrder = seededShuffle(S.images, S.me.id + "find"), imgPos = new Map(imgOrder.map((im, i) => [im.id, i]));
   const queue = [];
-  for (const im of order) for (const a of areasOf(im)) { const k = im.id + "|" + a.i; if (mine.has(k)) continue; queue.push({ img: im, area: a, n: cnt.get(k) || 0 }); }
-  queue.sort((a, b) => (a.n >= 2) - (b.n >= 2));   // areas nobody has finished twice first, image order kept
-  if (!queue.length) { toast("You've looked at every area. Thank you!"); return goHome(); }
-  const tapSize = batSize();
+  for (const im of imgOrder) for (const a of areasOf(im)) { const k = im.id + "|" + a.i; if (!mine.has(k)) queue.push({ img: im, area: a, key: k, n: cnt.get(k) || 0 }); }
+  queue.sort((a, b) => (a.n >= 2) - (b.n >= 2));   // areas fewer than 2 people have finished come first; image order kept
+  if (!queue.length) { toast("You've looked at every area of every image. Thank you!"); return goHome(); }
+  const defSize = batSize();
 
   const ui = workShell("Find missed bats");
-  ui.stage.classList.add("tap");
+  ui.stage.classList.add("draw");
   const progTxt = h("span", { class: "mono small" });
+  const panBtn = h("button", { class: "btn sm", type: "button", "aria-pressed": "false", title: "Turn on to drag the image with one finger (touch screens)" }, "Pan");
   const whole = h("button", { class: "btn sm", type: "button", title: "Whole image (W)" }, "Whole image");
   const help = h("button", { class: "btn sm ghost", type: "button" }, "?");
   const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
-  ui.bar.append(h("span", { class: "spacer" }), progTxt, whole, cBtn, bBtn, pSel, help);
-  let tapLabel = "BAT";
-  const asBat = h("button", { class: "btn", type: "button", "aria-pressed": "true" }, "Tap adds: Bat");
-  const asUnsure = h("button", { class: "btn", type: "button", "aria-pressed": "false" }, "Tap adds: Not sure");
-  const setTap = l => { tapLabel = l; asBat.setAttribute("aria-pressed", String(l === "BAT")); asUnsure.setAttribute("aria-pressed", String(l !== "BAT")); };
-  asBat.onclick = () => setTap("BAT"); asUnsure.onclick = () => setTap("AMBIGUOUS");
+  ui.bar.append(h("span", { class: "spacer" }), progTxt, panBtn, whole, cBtn, bBtn, pSel, help);
+
+  let curLabel = "BAT";
+  const labBat = h("button", { type: "button", "aria-pressed": "true" }, "Bat  [B]");
+  const labUns = h("button", { type: "button", "aria-pressed": "false" }, "Not sure  [A]");
+  const labSeg = h("div", { class: "seg", style: "min-width:240px" }, labBat, labUns);
+  const removeBtn = h("button", { class: "btn danger", type: "button", disabled: true, title: "Delete" }, "Remove box");
+  const undoBtn = h("button", { class: "btn", type: "button", disabled: true, title: "Ctrl+Z" }, "↶ Undo");
+  const prevBtn = h("button", { class: "btn", type: "button", disabled: true }, "‹ Previous area");
   const count = h("span", { class: "small" });
-  const doneBtn = h("button", { class: "ans bat", type: "button", style: "padding:10px 18px" }, "Next area");
-  const undoBtn = h("button", { class: "btn", type: "button" }, "↶ Undo");
-  ui.foot.append(h("div", { class: "qtext", text: "Tap any bat that has no box yet." }),
-    h("div", { class: "row", style: "justify-content:center" }, asBat, asUnsure, undoBtn, count, doneBtn),
-    h("div", { class: "hint", text: "Existing boxes are shown so you don't add them twice. Tap a box you added to remove it. Enter / Space = next area." }));
-  let qi = 0, added = [], doneN = 0;
-  W = { pic: null,
+  const nextBtn = h("button", { class: "ans bat", type: "button", style: "padding:10px 18px;font-size:16px" }, "Next area");
+  ui.foot.append(
+    h("div", { class: "qtext", text: "Look over the bright area. Tap a bat that has no box, or drag to draw one." }),
+    h("div", { class: "row", style: "justify-content:center" }, h("span", { class: "small", text: "New boxes are:" }), labSeg, removeBtn, undoBtn),
+    h("div", { class: "row", style: "justify-content:center" }, prevBtn, count, nextBtn),
+    h("div", { class: "hint", text: "Coloured boxes are already marked; dashed blue ones were added by other helpers. Click a box you added to select it, then drag it or its corners. Right-drag, Space-drag or two fingers move the image. Enter = next area." }));
+
+  let qi = 0, added = [], sel = -1, undoS = [], draft = null, history = [], saving = false, doneN = 0;
+  W = { pic: null, panTool: false,
     overlay(x, cw, ch) {
       const it = queue[qi]; if (!it || W.picId !== it.img.id) return; const a = it.area;
-      // dim outside the area
       const ax = a.x1 * V.scale + V.ox, ay = a.y1 * V.scale + V.oy, aw = (a.x2 - a.x1) * V.scale, ah = (a.y2 - a.y1) * V.scale;
       x.save(); x.fillStyle = "rgba(0,0,0,.55)"; x.beginPath(); x.rect(0, 0, cw, ch); x.rect(ax, ay, aw, ah); x.fill("evenodd"); x.restore();
       x.save(); x.strokeStyle = "rgba(255,255,255,.6)"; x.setLineDash([6, 4]); x.strokeRect(ax, ay, aw, ah); x.restore();
       for (const b of refBoxes(it.img)) if (isCheckable(b)) strokeBox(x, b, labelOf(b.label).color, { width: 1.5, alpha: .85 });
-      for (const b of finds.get(it.img.id) || []) if (b.who !== S.me.id) strokeBox(x, b, "#9EC5FF", { width: 1.5, dash: [3, 3] });
-      for (const b of added) strokeBox(x, b, labelOf(b.label).color, { width: 2.5, halo: true });
+      for (const b of finds.get(it.img.id) || []) strokeBox(x, b, "#9EC5FF", { width: 1.5, dash: [3, 3] });
+      added.forEach((b, i) => { strokeBox(x, b, labelOf(b.label).color, { width: i === sel ? 3 : 2.5, halo: true });
+        if (i === sel) for (const [hx, hy] of handles(b)) { const sx = hx * V.scale + V.ox, sy = hy * V.scale + V.oy; x.fillStyle = "#fff"; x.fillRect(sx - 4, sy - 4, 8, 8); } });
+      if (draft) strokeBox(x, normBox(draft), labelOf(curLabel).color, { dash: [5, 3] });
     },
-    onResize() { const it = queue[qi]; if (it && W.pic) viewRect(pad(it.area, it.img), W.pic.bmp.width, W.pic.bmp.height, false); },
-    keys(e, k) { if (k === "enter" || k === " ") { nextArea(); return true; } if (k === "backspace") { undoAdd(); return true; } if (k === "w") { whole.click(); return true; } if (k === "c") { cBtn.click(); return true; } return false; },
+    onResize() { const it = queue[qi]; if (it && W.pic && W.picId === it.img.id) viewRect(pad(it.area, it.img), W.pic.bmp.width, W.pic.bmp.height, false); },
+    keys(e, k) {
+      if (k === "enter") { nextArea(); return true; }
+      if (k === "delete" || k === "backspace") { sel >= 0 ? removeSel() : undo(); return true; }
+      if ((e.ctrlKey || e.metaKey) && k === "z") { undo(); return true; }
+      if (k === "b") { setLabel("BAT"); return true; } if (k === "a") { setLabel("AMBIGUOUS"); return true; }
+      if (k === "w") { whole.click(); return true; } if (k === "c") { cBtn.click(); return true; }
+      if (k === "escape") { sel = -1; upd(); return true; }
+      return false;
+    },
   };
   const pad = (a, im) => ({ x1: Math.max(0, a.x1 - (a.x2 - a.x1) * .06), y1: Math.max(0, a.y1 - (a.y2 - a.y1) * .06), x2: Math.min(im.width, a.x2 + (a.x2 - a.x1) * .06), y2: Math.min(im.height, a.y2 + (a.y2 - a.y1) * .06) });
+  const pushUndo = () => { undoS.push(JSON.stringify(added)); if (undoS.length > 100) undoS.shift(); };
+  function upd() {
+    const it = queue[qi];
+    if (it) progTxt.textContent = `Image ${imgPos.get(it.img.id) + 1} of ${S.images.length} · area ${it.area.i + 1} of ${it.area.n} · ${doneN} done`;
+    count.textContent = added.length ? `${added.length} box${added.length > 1 ? "es" : ""} added in this area` : "";
+    nextBtn.textContent = added.length ? "Save · next area" : "Nothing missing · next area";
+    removeBtn.disabled = sel < 0; undoBtn.disabled = !undoS.length; prevBtn.disabled = !history.length;
+    labBat.setAttribute("aria-pressed", String(curLabel === "BAT")); labUns.setAttribute("aria-pressed", String(curLabel !== "BAT"));
+    requestDraw();
+  }
+  function setLabel(l) { curLabel = l; if (sel >= 0 && added[sel].label !== l) { pushUndo(); added[sel].label = l; } upd(); }
+  function removeSel() { if (sel < 0) return; pushUndo(); added.splice(sel, 1); sel = -1; upd(); }
+  function undo() { if (!undoS.length) return; added = JSON.parse(undoS.pop()); sel = -1; upd(); }
+  labBat.onclick = () => setLabel("BAT"); labUns.onclick = () => setLabel("AMBIGUOUS");
+  removeBtn.onclick = removeSel; undoBtn.onclick = undo; nextBtn.onclick = () => nextArea(); prevBtn.onclick = () => prevArea();
   whole.onclick = () => { if (W.pic) viewFit(W.pic.bmp.width, W.pic.bmp.height, true); };
+  panBtn.onclick = () => { W.panTool = !W.panTool; panBtn.setAttribute("aria-pressed", String(W.panTool)); };
   help.onclick = () => findHelp();
-  undoBtn.onclick = () => undoAdd();
-  doneBtn.onclick = () => nextArea();
-  const upd = () => { count.textContent = added.length ? `${added.length} added here` : "nothing added here"; progTxt.textContent = `area ${doneN + 1} · ${S.images.length} images`; doneBtn.textContent = added.length ? "Save & next area" : "Nothing missing · next"; };
-  function undoAdd() { added.pop(); upd(); requestDraw(); }
+  const hitAdded = (ix, iy) => { let hit = -1, area = Infinity; const tol = 3 / V.scale;
+    added.forEach((b, i) => { if (ix >= b.x1 - tol && ix <= b.x2 + tol && iy >= b.y1 - tol && iy <= b.y2 + tol) { const ar = (b.x2 - b.x1) * (b.y2 - b.y1); if (ar < area) { area = ar; hit = i; } } }); return hit; };
+  const inImage = (ix, iy) => W.pic && ix >= 0 && iy >= 0 && ix <= W.pic.bmp.width && iy <= W.pic.bmp.height;
   bindStage({
-    onTap(sx, sy) {
-      const it = queue[qi]; if (!it || !W.pic) return; const [ix, iy] = toImg(sx, sy);
-      if (ix < 0 || iy < 0 || ix > W.pic.bmp.width || iy > W.pic.bmp.height) return;
-      const hit = added.findIndex(b => ix >= b.x1 - 3 && ix <= b.x2 + 3 && iy >= b.y1 - 3 && iy <= b.y2 + 3);
-      if (hit >= 0) { added.splice(hit, 1); upd(); requestDraw(); return; }
-      const [px, py] = warmPeak(W.pic, ix, iy, Math.max(5, tapSize * 0.7));
-      const s = tapSize / 2;
-      added.push({ id: "f_" + uid8(), label: tapLabel, x1: clamp(px - s, 0, W.pic.bmp.width), y1: clamp(py - s, 0, W.pic.bmp.height), x2: clamp(px + s, 0, W.pic.bmp.width), y2: clamp(py + s, 0, W.pic.bmp.height) });
-      upd(); requestDraw();
+    onDown(sx, sy) {
+      const it = queue[qi]; if (!it || !W.pic || W.picId !== it.img.id) return null;
+      const [ix, iy] = toImg(sx, sy);
+      if (sel >= 0) { const hn = hitHandle(added[sel], sx, sy); if (hn) { pushUndo(); return { mode: "resize", hn }; } }
+      return { mode: "pending", hit: hitAdded(ix, iy), start: [ix, iy], s: [sx, sy] };
+    },
+    onMove(sx, sy, g) {
+      let [ix, iy] = toImg(sx, sy); ix = clamp(ix, 0, W.pic.bmp.width); iy = clamp(iy, 0, W.pic.bmp.height);
+      if (g.mode === "pending") { if (Math.hypot(sx - g.s[0], sy - g.s[1]) < 5) return;
+        if (g.hit >= 0 && g.hit === sel) { pushUndo(); g.mode = "move"; g.orig = Object.assign({}, added[sel]); } else g.mode = "draw"; }
+      if (g.mode === "draw") draft = { x1: g.start[0], y1: g.start[1], x2: ix, y2: iy };
+      else if (g.mode === "move") { const o = g.orig, dx = clamp(ix - g.start[0], -o.x1, W.pic.bmp.width - o.x2), dy = clamp(iy - g.start[1], -o.y1, W.pic.bmp.height - o.y2); Object.assign(added[sel], { x1: o.x1 + dx, x2: o.x2 + dx, y1: o.y1 + dy, y2: o.y2 + dy }); }
+      else if (g.mode === "resize") { const b = added[sel]; if (g.hn.includes("w")) b.x1 = ix; if (g.hn.includes("e")) b.x2 = ix; if (g.hn.includes("n")) b.y1 = iy; if (g.hn.includes("s")) b.y2 = iy; }
+      requestDraw();
+    },
+    onUp(sx, sy, g) {
+      if (g.mode === "move" || g.mode === "resize") { added[sel] = normBox(added[sel]); upd(); return; }
+      if (g.mode === "draw") { const b = normBox(draft); draft = null;
+        if ((b.x2 - b.x1) * V.scale >= 4 && (b.y2 - b.y1) * V.scale >= 4) { pushUndo(); added.push({ id: "f_" + uid8(), label: curLabel, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }); sel = added.length - 1; upd(); return; }
+        g.mode = "pending"; }
+      // a click: select one of my boxes, or add a box fitted to the warm spot under the click
+      if (g.hit >= 0) { sel = g.hit === sel ? -1 : g.hit; upd(); return; }
+      const [ix, iy] = g.start; if (!inImage(ix, iy)) return;
+      const b = smartBox(W.pic, ix, iy, defSize);
+      pushUndo(); added.push(Object.assign({ id: "f_" + uid8(), label: curLabel }, b)); sel = added.length - 1; upd();
     },
   });
   async function show() {
-    const it = queue[qi]; added = []; upd();
-    if (!it) { W.pic = null; requestDraw(); ui.foot.replaceChildren(h("div", { class: "qtext", text: `All areas done — thank you!` }), h("div", { class: "row", style: "justify-content:center" }, h("button", { class: "btn primary", type: "button", onclick: () => exitWork() }, "Back to datasets"))); return; }
-    if (W.picId !== it.img.id) { setMsg("Loading image…"); try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load: " + errText(e)); return; } setMsg(""); viewFit(W.pic.bmp.width, W.pic.bmp.height, false); }
-    viewRect(pad(it.area, it.img), W.pic.bmp.width, W.pic.bmp.height, true);
+    const it = queue[qi]; sel = -1; undoS = []; draft = null;
+    if (!it) { W.pic = null; requestDraw(); ui.foot.replaceChildren(h("div", { class: "qtext", text: `All areas done (${doneN} this session). Thank you!` }), h("div", { class: "row", style: "justify-content:center" }, h("button", { class: "btn primary", type: "button", onclick: () => exitWork() }, "Back to datasets"))); return; }
+    added = JSON.parse(JSON.stringify(mine.get(it.key) || [])); upd();
+    if (W.picId !== it.img.id) { setMsg("Loading image…"); W.picId = null; try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load: " + errText(e)); return; } setMsg(""); viewFit(W.pic.bmp.width, W.pic.bmp.height, false); }
+    viewRect(pad(it.area, it.img), W.pic.bmp.width, W.pic.bmp.height, true); upd();
+  }
+  async function saveCurrent() {
+    const it = queue[qi]; if (!it) return true;
+    const body = added.map(b => ({ id: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }));
+    const { error } = await sb.from("area_checks").upsert({ image_id: it.img.id, area: it.area.i, profile_id: S.me.id, added: body }, { onConflict: "image_id,area,profile_id" });
+    if (error) { toast("Couldn't save: " + errText(error)); return false; }
+    if (!mine.has(it.key)) doneN++;
+    mine.set(it.key, body); return true;
   }
   async function nextArea() {
-    const it = queue[qi]; if (!it) return;
-    doneBtn.disabled = true;
-    const { error } = await sb.from("area_checks").upsert({ image_id: it.img.id, area: it.area.i, profile_id: S.me.id, added: added.map(b => ({ id: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })) }, { onConflict: "image_id,area,profile_id" });
-    doneBtn.disabled = false;
-    if (error) { toast("Couldn't save: " + errText(error)); return; }
-    if (added.length) { if (!finds.has(it.img.id)) finds.set(it.img.id, []); }
-    doneN++; qi++; show();
+    if (saving || !queue[qi]) return; saving = true; nextBtn.disabled = true;
+    const ok = await saveCurrent(); saving = false; nextBtn.disabled = false; if (!ok) return;
+    history.push(qi); qi++; show();
   }
-  if (!lsGet("roost:seenFindHelp", false)) { findHelp(); lsSet("roost:seenFindHelp", true); }
+  async function prevArea() {
+    if (saving || !history.length) return; saving = true;
+    const ok = await saveCurrent(); saving = false; if (!ok) return;
+    qi = history.pop(); show();
+  }
+  W.beforeExit = async () => { if (added.length && queue[qi]) await saveCurrent(); };
+  if (!lsGet("roost:seenFindHelp2", false)) { findHelp(); lsSet("roost:seenFindHelp2", true); }
   show();
 }
 function findHelp() {
   openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Find missed bats" }),
-    h("p", { style: "margin:0", text: "You'll see one part of an image at a time; the rest is dimmed. Coloured boxes are bats someone already marked. If you see a bat without a box, tap it: a box appears on the warmest spot under your finger. When you've looked over the area, press Next area. If there's nothing to add, that's useful too." }),
+    h("p", { style: "margin:0", text: "You'll see one part of an image at a time; the rest is dimmed. Coloured boxes are bats that are already marked. If you see a bat without a box:" }),
+    h("div", { class: "keys" }, ...[["Tap / click", "on the bat: a box is fitted to the warm spot automatically"], ["Drag", "to draw a box yourself, any size"],
+      ["Click your box", "to select it; then drag it, drag its corners, or press Remove box"], ["B / A", "make new (or the selected) box Bat / Not sure"],
+      ["Ctrl+Z", "undo"], ["Enter", "next area"], ["Right-drag, Space-drag, two fingers", "move the image; wheel or pinch to zoom"]].flatMap(([a, b]) => [h("span", { class: "kbd", text: a }), h("span", { text: b })])),
+    h("p", { style: "margin:0", text: "When you've looked over the area, press Next area. If there's nothing to add, that's a useful answer too." }),
     S.ds && S.ds.guidelines ? h("div", { class: "banner info", style: "white-space:pre-wrap", text: S.ds.guidelines }) : null,
     h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: closeModal }, "Start"))));
 }
-function warmPeak(pic, ix, iy, r) {
-  let d; try { d = pixels(pic); } catch { return [ix, iy]; }
-  const w = d.width, hh = d.height, px = d.data; let best = -1, bx = ix, by = iy;
-  const x0 = Math.max(1, Math.floor(ix - r)), x1 = Math.min(w - 2, Math.ceil(ix + r)), y0 = Math.max(1, Math.floor(iy - r)), y1 = Math.min(hh - 2, Math.ceil(iy + r));
-  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-    if ((x - ix) ** 2 + (y - iy) ** 2 > r * r) continue; let s = 0;
-    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const p = ((y + dy) * w + (x + dx)) * 4; s += px[p] + px[p + 1] + px[p + 2]; }
-    if (s > best) { best = s; bx = x + 0.5; by = y + 0.5; }
-  }
-  return [bx, by];
+// Fit a box to the warm blob nearest a click: find the warmest point nearby, measure the background
+// on a ring around it, and grow the region above half-way between background and peak.
+function smartBox(pic, ix, iy, def) {
+  const fallback = (cx, cy) => { const s = def / 2; return { x1: clamp(cx - s, 0, pic.bmp.width), y1: clamp(cy - s, 0, pic.bmp.height), x2: clamp(cx + s, 0, pic.bmp.width), y2: clamp(cy + s, 0, pic.bmp.height) }; };
+  let d; try { d = pixels(pic); } catch { return fallback(ix, iy); }
+  const w = d.width, hh = d.height, px = d.data;
+  const L = (x, y) => { x = clamp(x, 0, w - 1); y = clamp(y, 0, hh - 1); const p = (y * w + x) * 4; return (px[p] + px[p + 1] + px[p + 2]) / 3; };
+  const Ls = (x, y) => { let s = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) s += L(x + dx, y + dy); return s / 9; };
+  const r = Math.max(4, def * 0.6); let peak = -1, bx = Math.round(ix), by = Math.round(iy);
+  for (let y = Math.floor(iy - r); y <= Math.ceil(iy + r); y++) for (let x = Math.floor(ix - r); x <= Math.ceil(ix + r); x++) {
+    if (x < 0 || y < 0 || x >= w || y >= hh || (x - ix) ** 2 + (y - iy) ** 2 > r * r) continue; const v = Ls(x, y); if (v > peak) { peak = v; bx = x; by = y; } }
+  const R = Math.max(10, def * 1.3), ring = [];
+  for (let k = 0; k < 48; k++) { const t = k / 48 * Math.PI * 2; ring.push(L(Math.round(bx + R * Math.cos(t)), Math.round(by + R * Math.sin(t)))); }
+  ring.sort((a, b) => a - b); const bg = ring[ring.length >> 1];
+  if (peak - bg < 10) return fallback(ix, iy);              // no clear warm spot: a standard-size box where clicked
+  const thr = bg + 0.5 * (peak - bg), M = Math.max(15, Math.round(def * 2));
+  const x0 = Math.max(0, bx - M), y0 = Math.max(0, by - M), x1 = Math.min(w - 1, bx + M), y1 = Math.min(hh - 1, by + M), ww = x1 - x0 + 1;
+  const seen = new Uint8Array(ww * (y1 - y0 + 1)), st = [[bx, by]]; seen[(by - y0) * ww + (bx - x0)] = 1;
+  let mx1 = bx, my1 = by, mx2 = bx, my2 = by, edge = false;
+  while (st.length) { const [x, y] = st.pop(); mx1 = Math.min(mx1, x); my1 = Math.min(my1, y); mx2 = Math.max(mx2, x); my2 = Math.max(my2, y);
+    if ((x === x0 && x0 > 0) || (y === y0 && y0 > 0) || (x === x1 && x1 < w - 1) || (y === y1 && y1 < hh - 1)) edge = true;
+    for (const [nx, ny] of [[x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]]) { if (nx < x0 || ny < y0 || nx > x1 || ny > y1) continue; const q = (ny - y0) * ww + (nx - x0); if (seen[q]) continue; seen[q] = 1; if (Ls(nx, ny) >= thr) st.push([nx, ny]); } }
+  if (edge) return fallback(bx + 0.5, by + 0.5);             // spot is part of a large warm area: standard box on the peak
+  const padX = Math.max(1, (mx2 - mx1 + 1) * 0.15), padY = Math.max(1, (my2 - my1 + 1) * 0.15);
+  const b = { x1: mx1 - padX, y1: my1 - padY, x2: mx2 + 1 + padX, y2: my2 + 1 + padY };
+  if (b.x2 - b.x1 < 4) { const c = (b.x1 + b.x2) / 2; b.x1 = c - 2; b.x2 = c + 2; }
+  if (b.y2 - b.y1 < 4) { const c = (b.y1 + b.y2) / 2; b.y1 = c - 2; b.y2 = c + 2; }
+  return { x1: clamp(b.x1, 0, w), y1: clamp(b.y1, 0, hh), x2: clamp(b.x2, 0, w), y2: clamp(b.y2, 0, hh) };
 }
 
 // ================================================================== DRAW BOXES (full editor)
@@ -805,6 +927,10 @@ async function startEditor(im, start) {
   if (layer) { boxes = layer.boxes || []; basedOn = layer.based_on; }
   else if (start.from === "reference") { boxes = refBoxes(im).filter(isCheckable).map(b => ({ id: b.id, src: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })); basedOn = "reference"; }
   else if (start.layerId) { const { data } = await sb.from("layers").select("boxes").eq("id", start.layerId).maybeSingle(); boxes = ((data && data.boxes) || []).map(b => Object.assign({}, b, { src: b.id })); basedOn = start.from; }
+  // work that couldn't be saved last time (no connection) is kept in this browser; bring it back
+  const draftSaved = lsGet("roost:draft:" + S.me.id + ":" + im.id, null);
+  let restored = false;
+  if (draftSaved && (!layer || draftSaved.updated_at > layer.updated_at)) { boxes = draftSaved.boxes || []; basedOn = draftSaved.based_on || basedOn; restored = true; }
   const ui = workShell("Draw boxes · " + im.filename, { side: true });
   ui.stage.classList.add("draw");
   const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
@@ -852,15 +978,25 @@ async function startEditor(im, start) {
     const body = { image_id: im.id, profile_id: S.me.id, based_on: basedOn, boxes: boxes.map(b => ({ id: b.id, src: b.src, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })), status, note: note.value, updated_at: new Date().toISOString() };
     const { error } = await sb.from("layers").upsert(body, { onConflict: "image_id,profile_id" });
     saving = false;
-    if (error) { lsSet("roost:draft:" + im.id, body); toast("Couldn't save — kept in this browser. " + errText(error)); renderList(); return false; }
+    if (error) { lsSet("roost:draft:" + S.me.id + ":" + im.id, body); toast("Couldn't save — kept in this browser. " + errText(error)); renderList(); return false; }
+    try { localStorage.removeItem("roost:draft:" + S.me.id + ":" + im.id); } catch {}
     dirty = false; renderList(); return true;
   }
   note.oninput = () => { dirty = true; clearTimeout(saveT); saveT = setTimeout(save, 1500); renderList(); };
   finishBtn.onclick = async () => { status = status === "COMPLETE" ? "IN_PROGRESS" : "COMPLETE"; dirty = true; if (await save()) toast(status === "COMPLETE" ? "Marked done" : "Reopened"); };
   async function makeReference() {
     if (!S.me.is_admin) return;
-    const next = boxes.map(b => { const r = refBoxes(im).find(x => x.id === b.src); return r && !moved(r, b) ? Object.assign({}, r, { label: b.label }) : { id: b.src && r ? r.id : "n_" + uid8(), label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, conf: "HIGH", notes: "manual_box" }; });
-    const keepNeg = basedOn === "reference" || basedOn === "blank" ? refBoxes(im).filter(b => !isCheckable(b) && !boxes.some(x => x.src === b.id)) : [];
+    await save();
+    const ref = refBoxes(im);
+    const next = boxes.map(b => {
+      const r = ref.find(x => x.id === b.src);
+      if (!r) return { id: "n_" + uid8(), label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, conf: "HIGH", notes: "manual_box" };
+      const o = Object.assign({}, r, { label: b.label });
+      if (moved(r, b)) { Object.assign(o, { x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }); delete o.xc; delete o.yc; }
+      return o;
+    });
+    // Non-bat regions are hidden in the editor, so keep the existing ones unless this version contains them
+    const keepNeg = ref.filter(b => !isCheckable(b) && !boxes.some(x => x.src === b.id));
     if (await writeReference(im, next.concat(keepNeg), "from editor")) toast("Main labels updated (previous version archived)");
   }
   panBtn.onclick = () => { W.panTool = !W.panTool; panBtn.setAttribute("aria-pressed", String(W.panTool)); };
@@ -887,6 +1023,7 @@ async function startEditor(im, start) {
   };
   bindStage({
     onDown(sx, sy) {
+      if (!W.pic) return null;
       const [ix, iy] = toImg(sx, sy); const sb_ = boxes[sel];
       if (sb_) { const hn = hitHandle(sb_, sx, sy); if (hn) { pushUndo(); return { mode: "resize", hn }; }
         if (ix >= sb_.x1 && ix <= sb_.x2 && iy >= sb_.y1 && iy <= sb_.y2) return { mode: "pending", hit: sel, start: [ix, iy], s: [sx, sy] }; }
@@ -904,7 +1041,7 @@ async function startEditor(im, start) {
     },
     onUp(sx, sy, g) {
       if (g.mode === "pending") { sel = g.hit; renderList(); requestDraw(); return; }
-      if (g.mode === "draw") { const b = normBox(draft); draft = null; if (b.x2 - b.x1 >= 1 && b.y2 - b.y1 >= 1) { pushUndo(); boxes.push({ id: "n_" + uid8(), label: curLabel, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }); sel = boxes.length - 1; changed(); } else requestDraw(); return; }
+      if (g.mode === "draw") { const b = normBox(draft); draft = null; if ((b.x2 - b.x1) * V.scale >= 4 && (b.y2 - b.y1) * V.scale >= 4) { pushUndo(); boxes.push({ id: "n_" + uid8(), label: curLabel, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }); sel = boxes.length - 1; changed(); } else requestDraw(); return; }
       if (g.mode === "move" || g.mode === "resize") { boxes[sel] = normBox(boxes[sel]); changed(); }
     },
     onTap(sx, sy) { const [ix, iy] = toImg(sx, sy); let hit = -1; boxes.forEach((b, i) => { if (visible(b) && ix >= b.x1 - 2 && ix <= b.x2 + 2 && iy >= b.y1 - 2 && iy <= b.y2 + 2) hit = i; }); sel = hit; renderList(); requestDraw(); },
@@ -913,18 +1050,20 @@ async function startEditor(im, start) {
   setMsg("Loading image…");
   try { W.pic = await getImage(im); } catch (e) { setMsg("Couldn't load: " + errText(e)); return; }
   setMsg(""); viewFit(W.pic.bmp.width, W.pic.bmp.height, false);
-  if (!layer && start && start.from !== "blank") { dirty = true; save(); }
+  if (restored) { dirty = true; toast("Restored changes that hadn't been saved"); save(); }
+  else if (!layer && start && start.from !== "blank") { dirty = true; save(); }
 }
 
 // ================================================================== ADMIN: reference writes
-async function writeReference(im, boxes, reason) {
+async function writeReference(im, boxes, reason, dismissed) {
   const ref = im.reference || { version: 0, boxes: [] }; const v = ref.version || 0;
   const clean = boxes.map(b => { const o = {}; for (const k of ["id", "aid", "label", "x1", "y1", "x2", "y2", "xc", "yc", "conf", "notes", "dec", "by"]) if (b[k] !== undefined) o[k] = b[k]; return o; });
   if (ref.boxes && ref.boxes.length) {
     const { error } = await sb.from("reference_history").insert({ image_id: im.id, version: v, status: ref.status, boxes: ref.boxes, reason, saved_by: S.me.id });
     if (error) { toast("Couldn't archive: " + errText(error)); return false; }
   }
-  const next = { version: v + 1, status: ref.status === "NONE" ? "IN_PROGRESS" : (ref.status || "COMPLETE"), boxes: clean, updatedAt: Date.now(), source: reason };
+  // `dismissed` = places helpers marked as missed bats that the admin rejected; kept so they aren't offered again (never exported)
+  const next = { version: v + 1, status: ref.status === "NONE" ? "IN_PROGRESS" : (ref.status || "COMPLETE"), boxes: clean, updatedAt: Date.now(), source: reason, dismissed: dismissed || ref.dismissed || [] };
   const { data, error } = await sb.from("images").update({ reference: next }).eq("id", im.id).eq("reference->>version", String(v)).select("id");
   if (error) { toast("Couldn't save: " + errText(error)); return false; }
   if (!data || !data.length) { toast("Someone else changed this image's labels just now. Reload and try again."); return false; }
@@ -943,8 +1082,8 @@ async function openResults() {
   // cluster new finds per image
   const finds = [];
   const byImg = new Map(); for (const c of checks || []) for (const b of c.added || []) { if (!byImg.has(c.image_id)) byImg.set(c.image_id, []); byImg.get(c.image_id).push(Object.assign({ who: c.profile_id }, b)); }
-  for (const [imgId, list] of byImg) { const im = S.imgById.get(imgId); if (!im) continue; const ref = refBoxes(im).filter(isCheckable);
-    const clusters = []; for (const b of list) { if (ref.some(r => matches(r, b))) continue; const c = clusters.find(c => matches(c.members[0], b) && !c.members.some(m => m.who === b.who)); c ? c.members.push(b) : clusters.push({ members: [b] }); }
+  for (const [imgId, list] of byImg) { const im = S.imgById.get(imgId); if (!im) continue; const ref = refBoxes(im).filter(isCheckable), gone = (im.reference && im.reference.dismissed) || [];
+    const clusters = []; for (const b of list) { if (ref.some(r => matches(r, b)) || gone.some(r => matches(r, b))) continue; const c = clusters.find(c => matches(c.members[0], b) && !c.members.some(m => m.who === b.who)); c ? c.members.push(b) : clusters.push({ members: [b] }); }
     for (const c of clusters) { const med = k => { const s = c.members.map(m => m[k]).sort((a, b) => a - b); return s[s.length >> 1]; };
       finds.push({ img: im, box: { id: "n_" + uid8(), label: c.members.filter(m => m.label === "BAT").length >= c.members.length / 2 ? "BAT" : "AMBIGUOUS", x1: med("x1"), y1: med("y1"), x2: med("x2"), y2: med("y2"), conf: "HIGH", notes: `found_by_${c.members.length}` }, n: c.members.length, who: c.members.map(m => m.who) }); } }
   finds.sort((a, b) => b.n - a.n);
@@ -976,7 +1115,7 @@ async function acceptAllSuggested(list) {
   let n = 0;
   for (const [, items] of byImg) { const im = items[0].img; let boxes = refBoxes(im).map(b => Object.assign({}, b));
     for (const it of items) { const i = boxes.findIndex(b => b.id === it.box.id); if (i < 0) continue; const lab = ANSWER_TO_LABEL[it.to];
-      if (!lab) boxes.splice(i, 1); else boxes[i] = Object.assign(boxes[i], { label: lab, dec: "changed" }); n++; }
+      if (!lab) boxes.splice(i, 1); else boxes[i] = Object.assign(boxes[i], { dec: boxes[i].label === lab ? "kept" : "changed", label: lab }); n++; }
     if (!(await writeReference(im, boxes, "accept suggestions"))) return; }
   toast(`${n} changes applied`); await loadSummary(); openResults();
 }
@@ -1019,12 +1158,16 @@ async function startDecide(kind, items) {
     if (kind === "finds") {
       info.textContent = `${it.n} ${it.n === 1 ? "person" : "people"} tapped a bat here that has no box`; sub.textContent = it.who.map(personName).join(", ");
       const next = () => { i++; show(); };
-      btns.replaceChildren(mk("bat", "Add as Bat", "add"),
+      const reject = async () => {   // remember the rejection so this spot isn't suggested again
+        const gone = ((it.img.reference && it.img.reference.dismissed) || []).concat([{ x1: it.box.x1, y1: it.box.y1, x2: it.box.x2, y2: it.box.y2 }]);
+        if (await writeReference(it.img, refBoxes(it.img), "rejected missed bat", gone)) next(); };
+      btns.replaceChildren(h("button", { class: "ans bat", type: "button", onclick: () => { it.box.label = "BAT"; apply(it, "add"); } }, "Add as Bat"),
         h("button", { class: "ans unsure", type: "button", onclick: () => { it.box.label = "AMBIGUOUS"; apply(it, "add"); } }, "Add as Not sure"),
-        h("button", { class: "ans no", type: "button", onclick: next }, "Not a bat"),
+        h("button", { class: "ans no", type: "button", onclick: reject }, "Not a bat"),
         h("button", { class: "ans off", type: "button", onclick: next }, "Skip for now"));
     } else {
-      info.textContent = `Your label: ${labelOf(it.box.label).name}` + (kind === "suggested" ? ` · everyone said: ${({ bat: "Bat", not_bat: "Not a bat", unsure: "Not sure" })[it.to]}` : "");
+      const said = it.to === "bat" && it.r && it.r.off ? (it.box.label === "BAT" ? "it's a bat, but the box is in the wrong place" : "Bat (some said the box is off)") : ({ bat: "Bat", not_bat: "Not a bat", unsure: "Not sure" })[it.to];
+      info.textContent = `Your label: ${labelOf(it.box.label).name}` + (kind === "suggested" ? ` · helpers said: ${said}` : "");
       sub.textContent = voteLine(it.r);
       btns.replaceChildren(mk("bat", "Bat", "BAT"), mk("no", "Remove (not a bat)", "remove"), mk("unsure", "Not sure", "AMBIGUOUS"),
         it.r && it.r.off ? mk("off", "Bat + use fixed box", "BAT", true) : h("button", { class: "ans off", type: "button", onclick: () => { i++; show(); } }, "Skip"));
@@ -1150,11 +1293,10 @@ function onKey(e) {
   const tag = (e.target && e.target.tagName) || "";
   if (/INPUT|TEXTAREA|SELECT/.test(tag)) return;
   if (modalOpen()) { if (e.key === "Escape") closeModal(); return; }
-  if (e.key === " " && W && !W.keys) { spaceDown = true; }
   if (!W || !W.keys) return;
+  if (tag === "BUTTON" && (e.key === "Enter" || e.key === " ")) return;   // let a focused button handle its own Enter/Space
   const k = e.key.toLowerCase();
-  if (k === " " && W.keys(e, " ")) { e.preventDefault(); return; }
-  if (k === " ") { spaceDown = true; e.preventDefault(); return; }
+  if (k === " ") { spaceDown = true; e.preventDefault(); return; }       // hold Space and drag to move the image
   if (k === "+" || k === "=") { const [cw, ch] = stageSize(); zoomAt(V.scale * 1.3, cw / 2, ch / 2); return; }
   if (k === "-") { const [cw, ch] = stageSize(); zoomAt(V.scale / 1.3, cw / 2, ch / 2); return; }
   if (W.keys(e, k)) e.preventDefault();
