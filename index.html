@@ -113,6 +113,9 @@ body.working { overflow: hidden; } body.working #app { height: 100%; }
   .wmid { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr) auto; }
   .side { width: auto; border-left: 0; border-top: 1px solid var(--line); max-height: 34vh; }
   .ans { font-size: 15px; padding: 10px 4px; } .ans small { display: none; }
+  .hint { display: none; } .wfoot { gap: 6px; padding-top: 6px; } .wfoot .qtext { font-size: 15px; }
+  .wfoot .row { gap: 6px; } .wfoot .seg { min-width: 0 !important; } .wfoot .btn { padding: 6px 9px; }
+  body.working .topbar { display: none; } .wbar select { display: none; } .wbar { gap: 5px; padding-top: 6px; padding-bottom: 6px; }
   .wbar .progress { width: 90px; }
 }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
@@ -148,7 +151,7 @@ const CSV_FIELDS = ["image_id","filename","annotation_id","bat_id","label","clas
   "bbox_x1","bbox_y1","bbox_x2","bbox_y2","bbox_width","bbox_height","image_width","image_height","confidence","notes"];
 const ANSWER_TO_LABEL = { bat: "BAT", unsure: "AMBIGUOUS", not_bat: null, off: "BAT" };
 const LABEL_TO_ANSWER = { BAT: "bat", AMBIGUOUS: "unsure" };
-const VOTES_NEEDED = 2, ROUND = 40, MATCH_PX = 7, MATCH_EXPAND = 5;
+const ROUND = 40, MATCH_PX = 7, MATCH_EXPAND = 5;
 const WEB_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 
 // ------------------------------------------------------------------ state
@@ -299,21 +302,29 @@ function renderJoin(tab) {
 }
 
 // ------------------------------------------------------------------ data
+// Supabase returns at most 1000 rows per request: read every multi-row result page by page.
+async function fetchAll(make) {
+  const out = [];
+  for (let k = 0; ; k += 1000) {
+    const { data, error } = await make().range(k, k + 999);
+    if (error) throw error;
+    out.push(...(data || []));
+    if (!data || data.length < 1000) return out;
+  }
+}
+const votesNeeded = (ds = S.ds) => (ds && ds.votes_needed) || 2;   // answers each box needs (dataset setting)
 async function loadDatasets() {
   const { data, error } = await sb.from("datasets").select("*").order("created_at");
   if (error) throw error; S.datasets = data || [];
 }
 async function loadDataset(ds) {
   S.ds = ds;
-  const { data, error } = await sb.from("images").select("*").eq("dataset_id", ds.id).order("ord");
-  if (error) throw error;
-  S.images = data || []; S.imgById = new Map(S.images.map(i => [i.id, i]));
+  S.images = await fetchAll(() => sb.from("images").select("*").eq("dataset_id", ds.id).order("ord").order("id")); S.imgById = new Map(S.images.map(i => [i.id, i]));
   await loadSummary();
 }
 async function loadSummary() {
-  const { data, error } = await sb.rpc("vote_summary", { p_dataset: S.ds.id });
-  if (error) throw error;
-  S.summary = new Map((data || []).map(r => [r.image_id + "|" + r.target + "|" + r.box_id, r]));
+  const data = await fetchAll(() => sb.rpc("vote_summary", { p_dataset: S.ds.id }));
+  S.summary = new Map(data.map(r => [r.image_id + "|" + r.target + "|" + r.box_id, r]));
 }
 async function loadPeople() {
   const { data } = await sb.from("profiles").select("id,name,is_admin");
@@ -330,7 +341,7 @@ function boxStatus(img, b) {
   const r = S.summary.get(img.id + "|ref|" + b.id);
   const expect = LABEL_TO_ANSWER[b.label];
   if (b.dec) return { st: "decided", r };
-  if (!r || r.n < VOTES_NEEDED) return { st: "pending", r };
+  if (!r || r.n < votesNeeded()) return { st: "pending", r };
   const answers = { bat: r.bat + r.off, not_bat: r.not_bat, unsure: r.unsure };
   const top = Object.entries(answers).filter(([, n]) => n > 0);
   if (top.length === 1) return { st: top[0][0] === expect && !r.off ? "confirmed" : "suggested", to: top[0][0], r };
@@ -513,7 +524,12 @@ function workShell(title, opts = {}) {
   return { bar, stage, side, foot };
 }
 function setMsg(t) { const m = $("#stageMsg"); if (m) m.textContent = t || ""; }
-async function exitWork() { if (W && W.beforeExit) await W.beforeExit(); W = null; document.body.classList.remove("working"); if (S.ds) await refreshAndHome(); else goHome(); }
+async function exitWork() {
+  if (W && W.beforeExit) await W.beforeExit();
+  const to = W && W.exitTo; W = null; document.body.classList.remove("working");
+  if (to) return to();
+  if (S.ds) await refreshAndHome(); else goHome();
+}
 async function refreshAndHome() { try { await loadSummary(); } catch {} goHome(); }
 
 // ------------------------------------------------------------------ HOME
@@ -529,7 +545,11 @@ async function goHome() {
   if (!S.datasets.length) holder.append(h("div", { class: "panel" }, h("strong", { text: "No datasets yet." }),
     h("span", { class: "muted", text: S.me.is_admin ? "Create one with the button below." : "The admin hasn't added any images yet. Check back later." })));
   for (const ds of S.datasets) holder.append(await datasetCard(ds));
-  if (S.me.is_admin) page.append(h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: () => datasetModal(null) }, "New dataset")));
+  if (S.me.is_admin) page.append(h("div", { class: "panel" }, h("strong", { text: "Admin" }),
+    h("div", { class: "row" },
+      h("button", { class: "btn primary", type: "button", onclick: () => datasetModal(null) }, "New dataset"),
+      h("button", { class: "btn", type: "button", onclick: () => openPeople() }, "People & codes")),
+    h("div", { class: "small muted", text: "Each dataset card has its own admin buttons: Results, Manage images, Add images, Import labels and Settings (rename, hide from helpers, answers per box, delete)." })));
   page.append(h("div", { class: "panel small" }, h("strong", { text: "What the tasks mean" }),
     h("div", null, h("b", { text: "Quick check: " }), "you are shown one box at a time on the real image and answer Bat / Not a bat / Not sure. About 2 seconds each."),
     h("div", null, h("b", { text: "Find missed bats: " }), "you look over one part of an image at a time and tap any bat that has no box."),
@@ -537,19 +557,19 @@ async function goHome() {
   if (!S.me.is_admin) page.append(h("div", { class: "row small" }, h("button", { class: "btn sm ghost", type: "button", onclick: adminCodeModal }, "Project admin? Unlock admin tools")));
 }
 async function datasetCard(ds) {
-  S.ds = ds;
+  S.ds = ds; if (!S.me) return h("div");
   let imgs = [], summ = [];
   try {
-    const [a, b] = await Promise.all([sb.from("images").select("id,reference").eq("dataset_id", ds.id), sb.rpc("vote_summary", { p_dataset: ds.id })]);
-    imgs = a.data || []; summ = b.data || [];
+    [imgs, summ] = await Promise.all([fetchAll(() => sb.from("images").select("id,reference").eq("dataset_id", ds.id).order("id")), fetchAll(() => sb.rpc("vote_summary", { p_dataset: ds.id }))]);
   } catch {}
   const sm = new Map(summ.map(r => [r.image_id + "|" + r.target + "|" + r.box_id, r]));
   let total = 0, done = 0, mine = 0;
-  for (const im of imgs) for (const b of refBoxes(im)) if (isCheckable(b)) { total++; const r = sm.get(im.id + "|ref|" + b.id); if (b.dec || (r && r.n >= VOTES_NEEDED)) done++; if (r && r.mine) mine++; }
+  for (const im of imgs) for (const b of refBoxes(im)) if (isCheckable(b)) { total++; const r = sm.get(im.id + "|ref|" + b.id); if (b.dec || (r && r.n >= votesNeeded())) done++; if (r && r.mine) mine++; }
   const pct = total ? Math.round(100 * done / total) : 0;
   const open = async fn => { try { await loadDataset(ds); fn(); } catch (e) { toast("Couldn't open: " + errText(e)); } };
   const card = h("div", { class: "card" },
-    h("div", null, h("h3", { text: ds.name }), ds.description ? h("div", { class: "small muted", text: ds.description }) : null),
+    h("div", null, h("h3", { text: ds.name }), ds.hidden ? h("span", { class: "chip warn", text: "Hidden from helpers" }) : null, ds.description ? h("div", { class: "small muted", text: ds.description }) : null),
+    !imgs.length ? h("div", { class: "small muted", text: S.me.is_admin ? "No images yet. Use Add images below." : "No images yet." }) : null,
     h("div", { class: "small muted", text: `${imgs.length} images · ${total} boxes to check · ${pct}% checked · you've answered ${mine}` }),
     h("div", { class: "progress" }, h("i", { style: `width:${pct}%` })),
     total ? h("button", { class: "task main", type: "button", onclick: () => open(startQuickCheck) }, h("strong", { text: "Quick check" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Is this a bat? One box at a time." })) : null,
@@ -558,6 +578,8 @@ async function datasetCard(ds) {
   if (ds.guidelines) card.append(h("details", null, h("summary", { class: "small", text: "Guidelines" }), h("div", { class: "small", style: "white-space:pre-wrap;margin-top:6px", text: ds.guidelines })));
   if (S.me.is_admin) card.append(h("div", { class: "row" },
     h("button", { class: "btn sm", type: "button", onclick: () => open(openResults) }, "Results"),
+    h("button", { class: "btn sm", type: "button", onclick: () => open(openStats) }, "Activity & stats"),
+    h("button", { class: "btn sm", type: "button", onclick: () => open(openManageImages) }, "Manage images"),
     h("button", { class: "btn sm", type: "button", onclick: () => open(uploadModal) }, "Add images"),
     h("button", { class: "btn sm", type: "button", onclick: () => open(importModal) }, "Import labels"),
     h("button", { class: "btn sm", type: "button", onclick: () => datasetModal(ds) }, "Settings")));
@@ -581,7 +603,7 @@ function buildQueue() {
   for (const im of S.images) for (const b of refBoxes(im)) {
     if (!isCheckable(b) || b.dec) continue;
     const r = S.summary.get(im.id + "|ref|" + b.id);
-    if (r && (r.mine || r.n >= VOTES_NEEDED)) continue;
+    if (r && (r.mine || r.n >= votesNeeded())) continue;
     items.push({ img: im, box: b, target: "ref", n: r ? r.n : 0, pri: labelOf(b.label).role === "ignore" ? 0 : 1 });
   }
   // people spread across images: each person gets their own image order
@@ -711,8 +733,9 @@ function areasOf(img) {
 }
 async function startFindMissed() {
   setLoadingPage("Loading…");
-  const { data: checks, error } = await sb.from("area_checks").select("id,image_id,area,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id);
-  if (error) { toast(errText(error)); return goHome(); }
+  let checks;
+  try { checks = await fetchAll(() => sb.from("area_checks").select("id,image_id,area,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id")); }
+  catch (error) { toast(errText(error)); return goHome(); }
   const cnt = new Map(), mine = new Map(), finds = new Map();
   for (const c of checks) { const k = c.image_id + "|" + c.area; cnt.set(k, (cnt.get(k) || 0) + 1);
     if (c.profile_id === S.me.id) mine.set(k, c.added || []);
@@ -844,7 +867,7 @@ async function startFindMissed() {
   }
   async function prevArea() {
     if (saving || !history.length) return; saving = true;
-    const ok = await saveCurrent(); saving = false; if (!ok) return;
+    const it = queue[qi], ok = it && (added.length || mine.has(it.key)) ? await saveCurrent() : true; saving = false; if (!ok) return;
     qi = history.pop(); show();
   }
   W.beforeExit = async () => { if (added.length && queue[qi]) await saveCurrent(); };
@@ -894,7 +917,7 @@ function smartBox(pic, ix, iy, def) {
 // ================================================================== DRAW BOXES (full editor)
 async function openDrawPicker() {
   setLoadingPage("Loading…");
-  const { data: layers } = await sb.from("layers").select("id,image_id,profile_id,status,updated_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id);
+  const layers = await fetchAll(() => sb.from("layers").select("id,image_id,profile_id,status,updated_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id"));
   const byImg = new Map(); for (const l of layers || []) { if (!byImg.has(l.image_id)) byImg.set(l.image_id, []); byImg.get(l.image_id).push(l); }
   const main = $("#main"); main.replaceChildren(); document.body.classList.remove("working");
   const page = h("div", { class: "page" }); main.append(page);
@@ -911,26 +934,43 @@ async function openDrawPicker() {
   }
   page.append(h("div", { class: "table-wrap" }, tbl));
 }
-function startChooser(im, others) {
+function startChooser(im, others, opts = {}) {
   const refN = refBoxes(im).filter(isCheckable).length;
   const opt = (title, sub, fn) => h("button", { class: "task", type: "button", onclick: () => { closeModal(); fn(); } }, h("strong", { text: title }), h("span", { text: "›" }), h("span", { class: "muted", text: sub }));
   openModal(h("div", { style: "display:grid;gap:10px" }, h("h2", { text: im.filename }),
-    opt("Start blank", "Label it yourself without seeing anyone's boxes.", () => startEditor(im, { from: "blank" })),
-    refN ? opt("Correct the main labels", `${refN} bat/unsure boxes to check and fix.`, () => startEditor(im, { from: "reference" })) : null,
-    ...others.map(l => opt(`Correct ${personName(l.profile_id)}'s labels`, "Start from their version.", () => startEditor(im, { from: l.profile_id, layerId: l.id }))),
+    h("div", { class: "small muted", text: "How do you want to start? Your version is saved separately; nobody else's labels change." }),
+    opt("Start blank", "Label it yourself without seeing anyone's boxes.", () => startEditor(im, { from: "blank" }, opts)),
+    refN ? opt("Correct the main labels", `${refN} bat/unsure boxes to check and fix.`, () => startEditor(im, { from: "reference" }, opts)) : null,
+    ...others.map(l => opt(`Correct ${personName(l.profile_id)}'s labels`, "Start from their version.", () => startEditor(im, { from: l.profile_id, layerId: l.id }, opts))),
     h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
 }
-async function startEditor(im, start) {
+// Open the next / previous image in the editor, starting it the same way as the current one
+async function openNeighbour(im, delta, opts) {
+  const i = S.images.findIndex(x => x.id === im.id), t = S.images[i + delta];
+  if (!t) { toast(delta > 0 ? "That was the last image" : "This is the first image"); return; }
+  const { data: ls } = await sb.from("layers").select("id,profile_id").eq("image_id", t.id);
+  const mine = (ls || []).find(l => l.profile_id === S.me.id), others = (ls || []).filter(l => l.profile_id !== S.me.id);
+  if (mine) return startEditor(t, null, opts);
+  const mode = S.drawStart || "blank";
+  if (mode === "blank") return startEditor(t, { from: "blank" }, opts);
+  if (mode === "reference" && refBoxes(t).some(isCheckable)) return startEditor(t, { from: "reference" }, opts);
+  const theirs = others.find(l => l.profile_id === mode);
+  if (theirs) return startEditor(t, { from: mode, layerId: theirs.id }, opts);
+  startChooser(t, others, opts);   // that starting point doesn't exist on this image: ask
+}
+async function startEditor(im, start, opts = {}) {
+  if (start && start.from) S.drawStart = start.from;
+  if (!W) setLoadingPage("Opening " + im.filename + "…"); else setMsg("Opening " + im.filename + "…");
   let layer = null;
   { const { data } = await sb.from("layers").select("*").eq("image_id", im.id).eq("profile_id", S.me.id).maybeSingle(); layer = data; }
   let boxes = [], basedOn = "blank";
   if (layer) { boxes = layer.boxes || []; basedOn = layer.based_on; }
-  else if (start.from === "reference") { boxes = refBoxes(im).filter(isCheckable).map(b => ({ id: b.id, src: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })); basedOn = "reference"; }
-  else if (start.layerId) { const { data } = await sb.from("layers").select("boxes").eq("id", start.layerId).maybeSingle(); boxes = ((data && data.boxes) || []).map(b => Object.assign({}, b, { src: b.id })); basedOn = start.from; }
+  else if (start && start.from === "reference") { boxes = refBoxes(im).filter(isCheckable).map(b => ({ id: b.id, src: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })); basedOn = "reference"; }
+  else if (start && start.layerId) { const { data } = await sb.from("layers").select("boxes").eq("id", start.layerId).maybeSingle(); boxes = ((data && data.boxes) || []).map(b => Object.assign({}, b, { src: b.id })); basedOn = start.from; }
   // work that couldn't be saved last time (no connection) is kept in this browser; bring it back
   const draftSaved = lsGet("roost:draft:" + S.me.id + ":" + im.id, null);
   let restored = false;
-  if (draftSaved && (!layer || draftSaved.updated_at > layer.updated_at)) { boxes = draftSaved.boxes || []; basedOn = draftSaved.based_on || basedOn; restored = true; }
+  if (draftSaved && (!layer || new Date(draftSaved.updated_at) > new Date(layer.updated_at))) { boxes = draftSaved.boxes || []; basedOn = draftSaved.based_on || basedOn; restored = true; }
   const ui = workShell("Draw boxes · " + im.filename, { side: true });
   ui.stage.classList.add("draw");
   const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
@@ -938,8 +978,12 @@ async function startEditor(im, start) {
   const fitBtn = h("button", { class: "btn sm", type: "button", title: "F" }, "Fit");
   const showNon = h("button", { class: "btn sm", type: "button", "aria-pressed": "false" }, "Show non-bat");
   const syncTxt = h("span", { class: "small muted" });
-  ui.bar.append(h("span", { class: "spacer" }), syncTxt, fitBtn, panBtn, showNon, cBtn, bBtn, pSel);
-  let sel = -1, undoS = [], redoS = [], dirty = false, saving = false, saveT = null, curLabel = "BAT", showNonBat = false, status = (layer && layer.status) || "IN_PROGRESS", draft = null;
+  const pos = S.images.findIndex(x => x.id === im.id);
+  const prevImg = h("button", { class: "btn sm", type: "button", disabled: pos <= 0, title: "Previous image ( [ )" }, "‹ Prev image");
+  const nextImg = h("button", { class: "btn sm", type: "button", disabled: pos >= S.images.length - 1, title: "Next image ( ] )" }, "Next image ›");
+  const doneNextTop = h("button", { class: "btn sm primary", type: "button", disabled: pos >= S.images.length - 1 }, "Done · next ›");
+  ui.bar.append(h("span", { class: "spacer" }), syncTxt, prevImg, h("span", { class: "mono small", text: `${pos + 1}/${S.images.length}` }), nextImg, doneNextTop, fitBtn, panBtn, showNon, cBtn, bBtn, pSel);
+  let savedOnce = false, sel = -1, undoS = [], redoS = [], dirty = false, saving = false, saveT = null, curLabel = "BAT", showNonBat = false, status = (layer && layer.status) || "IN_PROGRESS", draft = null;
   const labs = labelsOf(S.ds);
   const visible = b => showNonBat || labelOf(b.label).role !== "negative";
   const side = ui.side;
@@ -947,14 +991,15 @@ async function startEditor(im, start) {
   const list = h("div", { class: "list", style: "max-height:30vh" });
   const counts = h("div", { class: "small mono" });
   const note = h("textarea", { rows: 2, placeholder: "Note about this image (optional)" }); note.value = (layer && layer.note) || "";
-  const finishBtn = h("button", { class: "btn primary", type: "button" }, "Mark done");
-  side.append(h("div", { class: "banner info small", text: basedOn === "blank" ? "Your own labels, starting blank." : basedOn === "reference" ? "Your corrected copy of the main labels. The originals don't change." : `Your corrected copy of ${personName(basedOn)}'s labels. Theirs don't change.` }),
+  const finishBtn = h("button", { class: "btn", type: "button" }, "Mark done");
+  const doneNext = h("button", { class: "btn primary", type: "button", disabled: pos >= S.images.length - 1, title: "Mark this image done and open the next one" }, "Done · next image ›");
+  side.append(h("div", { class: "banner info small", text: opts.exitTo === openManageImages ? "Admin: you're editing a copy of the main labels. Press \"Admin: make this the main labels\" to apply it." : basedOn === "blank" ? "Your own labels, starting blank." : basedOn === "reference" ? "Your corrected copy of the main labels. The originals don't change." : `Your corrected copy of ${personName(basedOn)}'s labels. Theirs don't change.` }),
     h("div", { class: "eyebrow", text: "Class to draw" }), labelBox,
     h("div", { class: "row" }, h("div", { class: "eyebrow", text: "Boxes" }), h("span", { class: "spacer" }), counts), list,
     h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => undo() }, "Undo"), h("button", { class: "btn sm", type: "button", onclick: () => redo() }, "Redo"), h("button", { class: "btn sm danger", type: "button", onclick: () => del() }, "Delete")),
-    note, h("div", { class: "row" }, finishBtn,
+    note, h("div", { class: "row" }, doneNext, finishBtn,
       S.me.is_admin ? h("button", { class: "btn sm", type: "button", onclick: () => makeReference() }, "Admin: make this the main labels") : null),
-    h("div", { class: "small muted", text: "Drag on the image to draw. Click a box to select it; drag it or its corners to adjust. B / A / N change the class. D deletes. Right-drag or Space-drag pans." }));
+    h("div", { class: "small muted", text: "Drag on the image to draw. Click a box to select it; drag it or its corners to adjust. B / A / N change the class. D deletes. Right-drag or Space-drag pans. [ and ] go to the previous / next image. Everything saves automatically." }));
   ui.foot.hidden = true;
   const renderLabels = () => labelBox.replaceChildren(...labs.map((l, i) => h("button", { class: "labelbtn", type: "button", "aria-pressed": String(curLabel === l.key), onclick: () => setLabel(l.key) },
     h("span", { class: "sw", style: `border-color:${l.color}` }), h("span", null, h("strong", { text: l.name }), l.hint ? h("div", { class: "small muted", text: l.hint }) : null), h("span", { class: "kbd", text: (l.hotkey || String(i + 1)).toUpperCase() }))));
@@ -963,7 +1008,7 @@ async function startEditor(im, start) {
     list.replaceChildren(...boxes.map((b, i) => visible(b) ? h("button", { class: "li" + (i === sel ? " cur" : ""), type: "button", onclick: () => { sel = i; renderList(); viewBox(b, W.pic.bmp.width, W.pic.bmp.height, true, 10); } },
       h("span", { class: "nm" }, h("span", { class: "sw", style: `border-color:${labelOf(b.label).color};margin-right:6px` }), labelOf(b.label).name, h("span", { class: "muted mono small", text: `  ${Math.round(b.x2 - b.x1)}×${Math.round(b.y2 - b.y1)}` })),
       h("span", { class: "small muted", text: String(i + 1) })) : null));
-    syncTxt.textContent = saving ? "Saving…" : dirty ? "Unsaved" : "Saved";
+    syncTxt.textContent = saving ? "Saving…" : dirty ? "Unsaved" : (layer || savedOnce) ? "Saved" : "Nothing to save yet";
     finishBtn.textContent = status === "COMPLETE" ? "Done ✓ (reopen)" : "Mark done";
   };
   const pushUndo = () => { undoS.push(JSON.stringify(boxes)); if (undoS.length > 200) undoS.shift(); redoS = []; };
@@ -971,21 +1016,27 @@ async function startEditor(im, start) {
   function undo() { if (!undoS.length) return; redoS.push(JSON.stringify(boxes)); boxes = JSON.parse(undoS.pop()); sel = -1; changed(); }
   function redo() { if (!redoS.length) return; undoS.push(JSON.stringify(boxes)); boxes = JSON.parse(redoS.pop()); sel = -1; changed(); }
   function del() { if (sel < 0) return; pushUndo(); boxes.splice(sel, 1); sel = -1; changed(); }
-  function setLabel(k) { curLabel = k; renderLabels(); if (sel >= 0 && boxes[sel].label !== k) { pushUndo(); boxes[sel].label = k; changed(); } }
+  function setLabel(k) { curLabel = k; renderLabels(); if (sel >= 0 && boxes[sel].label !== k) { pushUndo(); boxes[sel].label = k; changed(); } showNonIfNeeded(); }
+  function showNonIfNeeded() { if (!showNonBat && labelOf(curLabel).role === "negative") { showNonBat = true; showNon.setAttribute("aria-pressed", "true"); renderList(); requestDraw(); toast("Showing Non-bat boxes"); } }
   async function save() {
-    clearTimeout(saveT); if (!dirty) return true; if (saving) { saveT = setTimeout(save, 800); return false; }
+    clearTimeout(saveT); while (saving) await new Promise(r => setTimeout(r, 100));   // wait for a save already running
+    if (!dirty) return true;
     saving = true; renderList();
     const body = { image_id: im.id, profile_id: S.me.id, based_on: basedOn, boxes: boxes.map(b => ({ id: b.id, src: b.src, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })), status, note: note.value, updated_at: new Date().toISOString() };
     const { error } = await sb.from("layers").upsert(body, { onConflict: "image_id,profile_id" });
     saving = false;
     if (error) { lsSet("roost:draft:" + S.me.id + ":" + im.id, body); toast("Couldn't save — kept in this browser. " + errText(error)); renderList(); return false; }
     try { localStorage.removeItem("roost:draft:" + S.me.id + ":" + im.id); } catch {}
-    dirty = false; renderList(); return true;
+    dirty = false; savedOnce = true; renderList(); return true;
   }
   note.oninput = () => { dirty = true; clearTimeout(saveT); saveT = setTimeout(save, 1500); renderList(); };
   finishBtn.onclick = async () => { status = status === "COMPLETE" ? "IN_PROGRESS" : "COMPLETE"; dirty = true; if (await save()) toast(status === "COMPLETE" ? "Marked done" : "Reopened"); };
+  const go = async delta => { if (!(await save())) return; openNeighbour(im, delta, opts); };
+  prevImg.onclick = () => go(-1); nextImg.onclick = () => go(1);
+  doneNext.onclick = doneNextTop.onclick = async () => { status = "COMPLETE"; dirty = true; go(1); };
   async function makeReference() {
     if (!S.me.is_admin) return;
+    if (!(await confirmModal({ title: "Replace the main labels of this image?", body: "Your version becomes the main labels for " + im.filename + ". The current main labels are kept in History and can be restored.", confirmLabel: "Replace" }))) return;
     await save();
     const ref = refBoxes(im);
     const next = boxes.map(b => {
@@ -1010,6 +1061,8 @@ async function startEditor(im, start) {
     },
     onResize() { requestDraw(); },
     async beforeExit() { await save(); },
+    exitTo: opts.exitTo || openDrawPicker,
+    flushLocal() { if (dirty) lsSet("roost:draft:" + S.me.id + ":" + im.id, { image_id: im.id, profile_id: S.me.id, based_on: basedOn, boxes: boxes.map(b => ({ id: b.id, src: b.src, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })), status, note: note.value, updated_at: new Date().toISOString() }); },
     keys(e, k) {
       const hk = labs.find(l => (l.hotkey || "") === k) || (/^[1-9]$/.test(k) ? labs[+k - 1] : null);
       if (hk) { setLabel(hk.key); return true; }
@@ -1018,6 +1071,8 @@ async function startEditor(im, start) {
       if ((e.ctrlKey || e.metaKey) && k === "y") { redo(); return true; }
       if (k === "u") { undo(); return true; } if (k === "r") { redo(); return true; } if (k === "f") { fitBtn.click(); return true; } if (k === "c") { cBtn.click(); return true; }
       if (k === "escape") { sel = -1; renderList(); requestDraw(); return true; }
+      if (k === "]" || k === "pagedown") { if (!nextImg.disabled) go(1); return true; }
+      if (k === "[" || k === "pageup") { if (!prevImg.disabled) go(-1); return true; }
       return false;
     },
   };
@@ -1051,7 +1106,6 @@ async function startEditor(im, start) {
   try { W.pic = await getImage(im); } catch (e) { setMsg("Couldn't load: " + errText(e)); return; }
   setMsg(""); viewFit(W.pic.bmp.width, W.pic.bmp.height, false);
   if (restored) { dirty = true; toast("Restored changes that hadn't been saved"); save(); }
-  else if (!layer && start && start.from !== "blank") { dirty = true; save(); }
 }
 
 // ================================================================== ADMIN: reference writes
@@ -1074,8 +1128,8 @@ async function writeReference(im, boxes, reason, dismissed) {
 async function openResults() {
   setLoadingPage("Loading results…");
   await loadPeople();
-  const [{ data: checks }, { data: prog }] = await Promise.all([
-    sb.from("area_checks").select("id,image_id,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id),
+  const [checks, { data: prog }] = await Promise.all([
+    fetchAll(() => sb.from("area_checks").select("id,image_id,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id")),
     sb.rpc("people_progress", { p_dataset: S.ds.id })]);
   const groups = { confirmed: [], suggested: [], disputed: [], pending: [], decided: [] };
   for (const im of S.images) for (const b of refBoxes(im)) if (isCheckable(b)) { const s = boxStatus(im, b); groups[s.st].push(Object.assign({ img: im, box: b }, s)); }
@@ -1089,12 +1143,12 @@ async function openResults() {
   finds.sort((a, b) => b.n - a.n);
   const main = $("#main"); main.replaceChildren(); document.body.classList.remove("working");
   const page = h("div", { class: "page" }); main.append(page);
-  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Results · " + S.ds.name })));
+  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Results · " + S.ds.name }), h("span", { class: "spacer" }), h("button", { class: "btn sm", type: "button", onclick: () => openStats() }, "Activity & stats")));
   const total = Object.values(groups).reduce((n, g) => n + g.length, 0);
   const stat = (n, label, cls) => h("div", { class: "panel", style: "gap:2px" }, h("div", { class: "mono", style: "font-size:24px;font-weight:600", text: n }), h("div", { class: "small " + (cls || "muted"), text: label }));
   page.append(h("div", { class: "cards", style: "grid-template-columns:repeat(auto-fill,minmax(150px,1fr))" },
-    stat(total, "bat / unsure boxes"), stat(groups.confirmed.length, "confirmed (everyone agreed with you)"), stat(groups.suggested.length, "suggested changes (everyone agreed on something else)"),
-    stat(groups.disputed.length, "disputed (people disagreed)"), stat(groups.pending.length, `waiting for ${VOTES_NEEDED} answers`), stat(groups.decided.length, "decided by you"), stat(finds.length, "possible missed bats")));
+    stat(total, "bat / unsure boxes"), stat(groups.confirmed.length, "confirmed (helpers agreed with the label)"), stat(groups.suggested.length, "suggested changes (everyone agreed on something else)"),
+    stat(groups.disputed.length, "disputed (people disagreed)"), stat(groups.pending.length, `waiting for ${votesNeeded()} answers`), stat(groups.decided.length, "decided by you"), stat(finds.length, "possible missed bats")));
   const task = (title, sub, n, fn) => h("button", { class: "task" + (n ? " main" : ""), type: "button", disabled: !n, onclick: fn }, h("strong", { text: `${title} (${n})` }), h("span", { text: "›" }), h("span", { class: "muted", text: sub }));
   page.append(h("div", { class: "panel" }, h("strong", { text: "Your decisions" }),
     task("Suggested changes", "Everyone who answered agreed, but not with your label. Accept or keep yours, one by one.", groups.suggested.length, () => startDecide("suggested", groups.suggested)),
@@ -1110,7 +1164,118 @@ async function openResults() {
     h("div", { class: "row" }, h("button", { class: "btn primary sm", type: "button", onclick: exportReference }, "Download main labels"),
       h("button", { class: "btn sm", type: "button", onclick: () => exportAnswers(checks || []) }, "Download all answers (CSV)"))));
 }
+// ================================================================== ADMIN: activity & stats
+async function loadActivity() {
+  const ds = S.ds.id;
+  const [votes, checks, layers] = await Promise.all([
+    fetchAll(() => sb.from("votes").select("id,image_id,box_id,target,profile_id,answer,created_at,images!inner(dataset_id)").eq("images.dataset_id", ds).order("id")),
+    fetchAll(() => sb.from("area_checks").select("id,image_id,area,profile_id,added,created_at,images!inner(dataset_id)").eq("images.dataset_id", ds).order("id")),
+    fetchAll(() => sb.from("layers").select("id,image_id,profile_id,status,based_on,boxes,updated_at,images!inner(dataset_id)").eq("images.dataset_id", ds).order("id"))]);
+  return { votes, checks, layers };
+}
+function computeStats({ votes, checks, layers }) {
+  const refById = new Map(); for (const im of S.images) for (const b of refBoxes(im)) refById.set(im.id + "|" + b.id, b);
+  const pct = (a, b) => b ? Math.round(100 * a / b) : null;
+  const ppl = new Map(), P = id => { if (!ppl.has(id)) ppl.set(id, { id, votes: 0, bat: 0, not_bat: 0, unsure: 0, off: 0, agreeRef: 0, cmpRef: 0, agreePeer: 0, cmpPeer: 0, times: [], areas: 0, finds: 0, drawn: 0, drawnDone: 0, drawnBoxes: 0, first: null, last: null, perImg: new Map() }); return ppl.get(id); };
+  const stamp = (p, t) => { const d = new Date(t); if (!p.first || d < p.first) p.first = d; if (!p.last || d > p.last) p.last = d; };
+  const pi = (p, img) => { if (!p.perImg.has(img)) p.perImg.set(img, { votes: 0, agree: 0, cmp: 0, areas: 0, finds: 0, drawn: null }); return p.perImg.get(img); };
+  const byBox = new Map();
+  for (const v of votes) {
+    const p = P(v.profile_id); p.votes++; p[v.answer]++; p.times.push(new Date(v.created_at).getTime()); stamp(p, v.created_at);
+    const x = pi(p, v.image_id); x.votes++;
+    const r = refById.get(v.image_id + "|" + v.box_id);
+    if (r) { const exp = LABEL_TO_ANSWER[r.label]; if (exp) { p.cmpRef++; x.cmp++; const ok = v.answer === exp || (v.answer === "off" && exp === "bat"); if (ok) { p.agreeRef++; x.agree++; } } }
+    const k = v.image_id + "|" + v.box_id; if (!byBox.has(k)) byBox.set(k, []); byBox.get(k).push(v);
+  }
+  const norm = a => (a === "off" ? "bat" : a);
+  for (const list of byBox.values()) if (list.length > 1) for (const v of list) for (const w of list) if (v !== w) { const p = P(v.profile_id); p.cmpPeer++; if (norm(v.answer) === norm(w.answer)) p.agreePeer++; }
+  for (const c of checks) { const p = P(c.profile_id); p.areas++; p.finds += (c.added || []).length; stamp(p, c.created_at); const x = pi(p, c.image_id); x.areas++; x.finds += (c.added || []).length; }
+  for (const l of layers) { const p = P(l.profile_id); p.drawn++; if (l.status === "COMPLETE") p.drawnDone++; p.drawnBoxes += (l.boxes || []).length; stamp(p, l.updated_at); pi(p, l.image_id).drawn = l; }
+  for (const p of ppl.values()) {
+    const t = p.times.sort((a, b) => a - b), gaps = []; for (let i = 1; i < t.length; i++) { const g = (t[i] - t[i - 1]) / 1000; if (g > 0 && g < 120) gaps.push(g); }
+    gaps.sort((a, b) => a - b); p.secPerAnswer = gaps.length ? gaps[gaps.length >> 1] : null;
+    p.agreeRefPct = pct(p.agreeRef, p.cmpRef); p.agreePeerPct = pct(p.agreePeer, p.cmpPeer);
+  }
+  // per image
+  const imgs = S.images.map(im => {
+    const boxes = refBoxes(im), c = {}; boxes.forEach(b => (c[b.label] = (c[b.label] || 0) + 1));
+    const chk = boxes.filter(isCheckable); let full = 0, disputed = 0, answers = 0, decided = 0;
+    for (const b of chk) { const s = boxStatus(im, b); const r = S.summary.get(im.id + "|ref|" + b.id); if (r) answers += r.n; if (s.st === "disputed") disputed++; if (s.st === "decided") decided++; if (b.dec || (r && r.n >= votesNeeded())) full++; }
+    const areaN = areasOf(im).length, areaSeen = new Set(checks.filter(x => x.image_id === im.id).map(x => x.area));
+    const taps = checks.filter(x => x.image_id === im.id).reduce((n, x) => n + (x.added || []).length, 0);
+    const ls = layers.filter(l => l.image_id === im.id);
+    return { im, bat: c.BAT || 0, unsure: c.AMBIGUOUS || 0, non: c.NON_BAT || 0, checkable: chk.length, full, fullPct: pct(full, chk.length), disputed, decided, answers,
+      areaN, areaSeen: areaSeen.size, areaPct: pct(areaSeen.size, areaN), areaChecks: checks.filter(x => x.image_id === im.id).length, taps,
+      drawn: ls.length, drawnDone: ls.filter(l => l.status === "COMPLETE").length, version: (im.reference && im.reference.version) || 0 };
+  });
+  // per day
+  const days = new Map(), D = t => { const k = new Date(t).toLocaleDateString("en-CA"); if (!days.has(k)) days.set(k, { day: k, votes: 0, areas: 0, drawn: 0, people: new Set() }); return days.get(k); };
+  for (const v of votes) { const d = D(v.created_at); d.votes++; d.people.add(v.profile_id); }
+  for (const c of checks) { const d = D(c.created_at); d.areas++; d.people.add(c.profile_id); }
+  for (const l of layers) { const d = D(l.updated_at); d.drawn++; d.people.add(l.profile_id); }
+  return { people: [...ppl.values()].sort((a, b) => (b.votes + b.areas + b.drawn) - (a.votes + a.areas + a.drawn)), imgs, days: [...days.values()].sort((a, b) => b.day.localeCompare(a.day)) };
+}
+async function openStats() {
+  setLoadingPage("Loading activity…");
+  let act; try { await Promise.all([loadSummary(), loadPeople()]); act = await loadActivity(); } catch (e) { toast(errText(e)); return goHome(); }
+  const st = computeStats(act);
+  const main = $("#main"); main.replaceChildren();
+  const page = h("div", { class: "page", style: "max-width:1300px" }); main.append(page);
+  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Activity & stats · " + S.ds.name }), h("span", { class: "spacer" }),
+    h("button", { class: "btn sm", type: "button", onclick: () => openResults() }, "Results"), h("button", { class: "btn sm", type: "button", onclick: () => openStats() }, "Refresh")));
+  const chk = st.imgs.reduce((n, x) => n + x.checkable, 0), full = st.imgs.reduce((n, x) => n + x.full, 0);
+  const areas = st.imgs.reduce((n, x) => n + x.areaN, 0), areasSeen = st.imgs.reduce((n, x) => n + x.areaSeen, 0);
+  const active7 = st.people.filter(p => p.last && Date.now() - p.last < 7 * 864e5).length;
+  const tile = (n, label) => h("div", { class: "panel", style: "gap:2px" }, h("div", { class: "mono", style: "font-size:22px;font-weight:600", text: n }), h("div", { class: "small muted", text: label }));
+  page.append(h("div", { class: "cards", style: "grid-template-columns:repeat(auto-fill,minmax(150px,1fr))" },
+    tile(`${chk ? Math.round(100 * full / chk) : 0}%`, `boxes fully checked (${full} of ${chk}, ${votesNeeded()} answers each)`),
+    tile(act.votes.length, "quick answers in total"), tile(`${areas ? Math.round(100 * areasSeen / areas) : 0}%`, `image areas looked at (${areasSeen} of ${areas})`),
+    tile(act.checks.reduce((n, c) => n + (c.added || []).length, 0), "missed-bat taps"), tile(act.layers.length, "drawn versions"),
+    tile(st.people.length, "people who have done work"), tile(active7, "active in the last 7 days")));
+  const fmt = v => (v == null ? "—" : v), when = d => (d ? d.toLocaleString() : "—");
+  const csvBtn = (name, rows) => h("button", { class: "btn sm", type: "button", onclick: () => download(`${S.ds.name.replace(/[^A-Za-z0-9]+/g, "-")}_${name}_${stamp()}.csv`, toCsv(rows, Object.keys(rows[0] || { empty: "" })), "text/csv") }, "Download CSV");
+  // people
+  const pRows = st.people.map(p => ({ person: personName(p.id), quick_answers: p.votes, bat: p.bat, not_a_bat: p.not_bat, not_sure: p.unsure, box_off: p.off,
+    agrees_with_main_labels_pct: fmt(p.agreeRefPct), agrees_with_other_helpers_pct: fmt(p.agreePeerPct), median_seconds_per_answer: p.secPerAnswer == null ? "—" : p.secPerAnswer.toFixed(1),
+    areas_looked_at: p.areas, missed_bats_added: p.finds, images_drawn: p.drawn, images_drawn_done: p.drawnDone, boxes_drawn: p.drawnBoxes, first_active: when(p.first), last_active: when(p.last) }));
+  const pt = h("tbody"); st.people.forEach((p, i) => { const r = pRows[i];
+    pt.append(h("tr", null, h("td", null, h("button", { class: "btn sm ghost", type: "button", onclick: () => personDetail(p, st) }, r.person)),
+      ...["quick_answers", "bat", "not_a_bat", "not_sure", "box_off", "agrees_with_main_labels_pct", "agrees_with_other_helpers_pct", "median_seconds_per_answer", "areas_looked_at", "missed_bats_added", "images_drawn", "images_drawn_done", "boxes_drawn"].map(k => h("td", { class: "num", text: r[k] })),
+      h("td", { class: "small", text: r.last_active }))); });
+  page.append(h("div", { class: "panel" }, h("div", { class: "row" }, h("strong", { text: "People" }), h("span", { class: "spacer" }), st.people.length ? csvBtn("people", pRows) : null),
+    h("div", { class: "small muted", text: "Agreement with main labels = share of their Quick check answers that match the current main label (useful to spot careless or confused helpers). Agreement with other helpers = how often they gave the same answer as others on the same box. Click a name for their work per image." }),
+    st.people.length ? h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Person", "Answers", "Bat", "Not bat", "Not sure", "Box off", "% = main", "% = others", "s / answer", "Areas", "Bats added", "Drawn", "Done", "Boxes drawn", "Last active"].map(t => h("th", { text: t })))), pt))
+      : h("div", { class: "muted", text: "No work yet." })));
+  // images
+  const iRows = st.imgs.map(x => ({ image: x.im.filename, bat: x.bat, not_sure: x.unsure, non_bat: x.non, boxes_to_check: x.checkable, fully_checked: x.full, fully_checked_pct: fmt(x.fullPct), quick_answers: x.answers,
+    disputed: x.disputed, decided: x.decided, areas: x.areaN, areas_looked_at: x.areaSeen, areas_pct: fmt(x.areaPct), area_checks: x.areaChecks, missed_bat_taps: x.taps, drawn_versions: x.drawn, drawn_done: x.drawnDone, label_version: x.version }));
+  const it = h("tbody"); iRows.forEach(r => it.append(h("tr", null, h("td", { text: r.image }), ...Object.keys(r).slice(1).map(k => h("td", { class: "num", text: r[k] })))));
+  page.append(h("div", { class: "panel" }, h("div", { class: "row" }, h("strong", { text: "Images" }), h("span", { class: "spacer" }), csvBtn("images", iRows)),
+    h("div", { class: "small muted", text: "Per image: main-label counts, how many of its bat/not-sure boxes have enough answers, disputed and decided boxes, how many of its areas were looked at in Find missed bats, taps, and drawn versions." }),
+    h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Image", "Bat", "Not sure", "Non-bat", "To check", "Checked", "%", "Answers", "Disputed", "Decided", "Areas", "Looked at", "%", "Area checks", "Taps", "Drawn", "Done", "Version"].map(t => h("th", { text: t })))), it))));
+  // days
+  if (st.days.length) {
+    const dRows = st.days.map(d => ({ day: d.day, quick_answers: d.votes, areas: d.areas, drawn_versions_updated: d.drawn, people_active: d.people.size }));
+    const max = Math.max(...dRows.map(d => d.quick_answers + d.areas + d.drawn_versions_updated), 1);
+    page.append(h("div", { class: "panel" }, h("div", { class: "row" }, h("strong", { text: "Daily activity" }), h("span", { class: "spacer" }), csvBtn("daily", dRows)),
+      h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Day", "Answers", "Areas", "Drawn", "People", ""].map(t => h("th", { text: t })))),
+        h("tbody", null, ...dRows.map(d => h("tr", null, h("td", { text: d.day }), h("td", { class: "num", text: d.quick_answers }), h("td", { class: "num", text: d.areas }), h("td", { class: "num", text: d.drawn_versions_updated }), h("td", { class: "num", text: d.people_active }),
+          h("td", { style: "width:40%" }, h("div", { class: "progress" }, h("i", { style: `width:${100 * (d.quick_answers + d.areas + d.drawn_versions_updated) / max}%` }))))))))));
+  }
+}
+function personDetail(p, st) {
+  const rows = S.images.filter(im => p.perImg.has(im.id)).map(im => { const x = p.perImg.get(im.id);
+    return h("tr", null, h("td", { text: im.filename }), h("td", { class: "num", text: x.votes }), h("td", { class: "num", text: x.cmp ? Math.round(100 * x.agree / x.cmp) + "%" : "—" }),
+      h("td", { class: "num", text: x.areas }), h("td", { class: "num", text: x.finds }),
+      h("td", { text: x.drawn ? `${(x.drawn.boxes || []).length} boxes · ${x.drawn.status === "COMPLETE" ? "done" : "in progress"} · from ${x.drawn.based_on === "blank" ? "blank" : x.drawn.based_on === "reference" ? "main labels" : personName(x.drawn.based_on)}` : "—" })); });
+  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: personName(p.id) + " · " + S.ds.name }),
+    h("div", { class: "small", text: `${p.votes} quick answers (${p.bat} bat, ${p.not_bat} not a bat, ${p.unsure} not sure, ${p.off} box off) · ${p.agreeRefPct ?? "—"}% match the main labels · ${p.agreePeerPct ?? "—"}% match other helpers · median ${p.secPerAnswer == null ? "—" : p.secPerAnswer.toFixed(1) + " s"} per answer · ${p.areas} areas, ${p.finds} bats added · ${p.drawn} images drawn (${p.drawnDone} done). First active ${p.first ? p.first.toLocaleString() : "—"}, last ${p.last ? p.last.toLocaleString() : "—"}.` }),
+    rows.length ? h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Image", "Answers", "% = main", "Areas", "Bats added", "Drawn version"].map(t => h("th", { text: t })))), h("tbody", null, ...rows))) : h("div", { class: "muted", text: "No work on this dataset." }),
+    h("div", { class: "row" }, h("button", { class: "btn", type: "button", onclick: closeModal }, "Close"))));
+}
+
 async function acceptAllSuggested(list) {
+  if (!(await confirmModal({ title: `Apply all ${list.length} suggested changes?`, body: `This changes ${list.length} boxes in the main labels (some may be removed). Each image's previous labels are kept in Manage images → History.`, confirmLabel: "Apply all" }))) return;
   const byImg = new Map(); for (const it of list) { if (!byImg.has(it.img.id)) byImg.set(it.img.id, []); byImg.get(it.img.id).push(it); }
   let n = 0;
   for (const [, items] of byImg) { const im = items[0].img; let boxes = refBoxes(im).map(b => Object.assign({}, b));
@@ -1127,11 +1292,13 @@ async function startDecide(kind, items) {
   const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
   ui.bar.append(h("span", { class: "spacer" }), progTxt, others, whole, cBtn, bBtn, pSel);
   const info = h("div", { class: "qtext" }); const sub = h("div", { class: "hint" });
-  const btns = h("div", { class: "answers" });
+  const btns = h("div", { class: "answers", style: "grid-template-columns:repeat(auto-fit,minmax(120px,1fr))" });
   ui.foot.append(info, sub, btns);
-  let i = 0, showOthers = false;
-  W = { pic: null, cur: null,
-    overlay(x) { const it = W.cur; if (!it || W.picId !== it.img.id) return; if (showOthers) for (const b of refBoxes(it.img)) if (b.id !== it.box.id && isCheckable(b)) strokeBox(x, b, labelOf(b.label).color, { width: 1, alpha: .7, dash: [3, 3] });
+  let i = 0, showOthers = false, fixes = [];
+  W = { pic: null, cur: null, exitTo: async () => { await loadSummary(); openResults(); },
+    overlay(x) { const it = W.cur; if (!it || W.picId !== it.img.id) return;
+      for (const f of fixes) strokeBox(x, f, "#9EC5FF", { width: 2, dash: [4, 3] });
+      if (showOthers) for (const b of refBoxes(it.img)) if (b.id !== it.box.id && isCheckable(b)) strokeBox(x, b, labelOf(b.label).color, { width: 1, alpha: .7, dash: [3, 3] });
       strokeBox(x, it.box, kind === "finds" ? "#9EC5FF" : labelOf(it.box.label).color, { width: 2, halo: true, brackets: true }); },
     onResize() { if (W.cur && W.pic) viewBox(W.cur.box, W.pic.bmp.width, W.pic.bmp.height, false); },
     keys(e, k) { const b = [...btns.querySelectorAll("button")][+k - 1]; if (b) { b.click(); return true; } if (k === "o") { others.click(); return true; } if (k === "w") { whole.click(); return true; } return false; },
@@ -1145,7 +1312,9 @@ async function startDecide(kind, items) {
     if (action === "add") boxes.push(Object.assign({}, it.box, { dec: "added" }));
     else if (action === "remove") { if (k >= 0) boxes.splice(k, 1); }
     else if (k >= 0) { boxes[k].label = action; boxes[k].dec = boxes[k].label === it.box.label ? "kept" : "changed";
-      if (action === "BAT" && it.r && it.r.off) { const { data } = await sb.from("votes").select("fixed_box").match({ image_id: it.img.id, target: "ref", box_id: it.box.id, answer: "off" }).limit(1); const f = data && data[0] && data[0].fixed_box; if (f && fixBoxToo) { Object.assign(boxes[k], f); delete boxes[k].xc; delete boxes[k].yc; } } }
+      if (action === "BAT" && fixBoxToo && fixes.length) {   // several helpers may have fixed it: use the median of their boxes
+        const med = key => { const v = fixes.map(f => f[key]).sort((a, b) => a - b), m = v.length >> 1; return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2; };
+        Object.assign(boxes[k], { x1: med("x1"), y1: med("y1"), x2: med("x2"), y2: med("y2") }); delete boxes[k].xc; delete boxes[k].yc; } }
     if (await writeReference(it.img, boxes, "decision")) { i++; show(); }
   }
   let fixBoxToo = false;
@@ -1153,7 +1322,9 @@ async function startDecide(kind, items) {
     const it = items[i]; W.cur = it; progTxt.textContent = `${Math.min(i + 1, items.length)}/${items.length}`;
     if (!it) { W.pic = null; requestDraw(); info.textContent = "All done here."; sub.textContent = ""; btns.replaceChildren(h("button", { class: "btn primary", type: "button", onclick: async () => { await loadSummary(); openResults(); } }, "Back to results")); return; }
     if (W.picId !== it.img.id) { setMsg("Loading…"); try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg(errText(e)); return; } setMsg(""); }
-    viewBox(it.box, W.pic.bmp.width, W.pic.bmp.height, true);
+    fixes = [];
+    if (it.r && it.r.off) { const { data } = await sb.from("votes").select("fixed_box").match({ image_id: it.img.id, target: "ref", box_id: it.box.id, answer: "off" }); fixes = (data || []).map(v => v.fixed_box).filter(Boolean); }
+    viewBox(it.box, W.pic.bmp.width, W.pic.bmp.height, true); requestDraw();
     const mk = (cls, label, action, extra) => h("button", { class: "ans " + cls, type: "button", onclick: () => { fixBoxToo = !!extra; apply(it, action); } }, label);
     if (kind === "finds") {
       info.textContent = `${it.n} ${it.n === 1 ? "person" : "people"} tapped a bat here that has no box`; sub.textContent = it.who.map(personName).join(", ");
@@ -1168,28 +1339,220 @@ async function startDecide(kind, items) {
     } else {
       const said = it.to === "bat" && it.r && it.r.off ? (it.box.label === "BAT" ? "it's a bat, but the box is in the wrong place" : "Bat (some said the box is off)") : ({ bat: "Bat", not_bat: "Not a bat", unsure: "Not sure" })[it.to];
       info.textContent = `Your label: ${labelOf(it.box.label).name}` + (kind === "suggested" ? ` · helpers said: ${said}` : "");
-      sub.textContent = voteLine(it.r);
-      btns.replaceChildren(mk("bat", "Bat", "BAT"), mk("no", "Remove (not a bat)", "remove"), mk("unsure", "Not sure", "AMBIGUOUS"),
-        it.r && it.r.off ? mk("off", "Bat + use fixed box", "BAT", true) : h("button", { class: "ans off", type: "button", onclick: () => { i++; show(); } }, "Skip"));
+      sub.textContent = voteLine(it.r) + (fixes.length ? " · dashed blue = the box helpers drew" : "");
+      btns.replaceChildren(mk("bat", "Keep as Bat", "BAT"), mk("no", "Remove (not a bat)", "remove"), mk("unsure", "Not sure", "AMBIGUOUS"),
+        fixes.length ? mk("off", "Bat + use their box", "BAT", true) : null,
+        h("button", { class: "btn", type: "button", onclick: () => { i++; show(); } }, "Skip"));
     }
   }
   show();
 }
 
 // ================================================================== ADMIN: datasets, upload, import
+// A confirmation dialog. With `typeToConfirm`, the person must type that text first (for things that can't be undone).
+function confirmModal({ title, body, confirmLabel, danger, typeToConfirm }) {
+  return new Promise(resolve => {
+    const input = typeToConfirm ? h("input", { type: "text", id: "confirmText", autocomplete: "off", placeholder: typeToConfirm }) : null;
+    const ok = h("button", { class: "btn " + (danger ? "danger" : "primary"), type: "submit", disabled: !!typeToConfirm }, confirmLabel || "OK");
+    if (danger) ok.style.cssText = "background:var(--bad);color:#fff;border-color:var(--bad)";
+    if (input) input.oninput = () => { ok.disabled = input.value.trim() !== typeToConfirm; };
+    const cancel = h("button", { class: "btn", type: "button", onclick: () => { closeModal(); resolve(false); } }, "Cancel");
+    const form = h("form", { style: "display:grid;gap:12px" }, h("h2", { text: title }), body ? h("div", { style: "white-space:pre-wrap", text: body }) : null,
+      input ? h("label", { class: "field" }, h("span", { text: `Type "${typeToConfirm}" to confirm` }), input) : null, h("div", { class: "row" }, ok, cancel));
+    form.addEventListener("submit", e => { e.preventDefault(); if (ok.disabled) return; closeModal(); resolve(true); });
+    openModal(form);
+    $("#modalRoot .modal-back").addEventListener("click", e => { if (e.target.classList.contains("modal-back")) resolve(false); });
+  });
+}
+async function rpcOk(fn, args) {
+  const { data, error } = await sb.rpc(fn, args);
+  if (error) { toast("Couldn't do that: " + errText(error)); return null; }
+  if (data && data.error) { toast({ admin_only: "Only admins can do that.", cannot_remove_self: "You can't do that to your own account.", bad_pin: "A PIN is exactly 4 digits.",
+    team_code_short: "The team code needs at least 4 characters.", admin_code_short: "The admin code needs at least 8 characters." }[data.error] || data.error); return null; }
+  return data || {};
+}
+
+// ---------------------------------------------------------------- dataset settings (admin)
 function datasetModal(ds) {
-  const isNew = !ds; ds = ds || { name: "", description: "", guidelines: "", labels: DEFAULT_LABELS };
+  const isNew = !ds; ds = ds || { name: "", description: "", guidelines: "", hidden: false, votes_needed: 2 };
   const name = h("input", { type: "text", id: "dsName", value: ds.name, placeholder: "e.g. Thermal canopy frames" });
-  const desc = h("input", { type: "text", id: "dsDesc", value: ds.description || "" });
+  const desc = h("input", { type: "text", id: "dsDesc", value: ds.description || "", placeholder: "One line about these images" });
   const guide = h("textarea", { id: "dsGuide", rows: 6, placeholder: "What counts as a bat? When to use Not sure?" }); guide.value = ds.guidelines || "";
-  const err = h("div", { class: "err" }); const go = h("button", { class: "btn primary", type: "button" }, isNew ? "Create" : "Save");
-  go.onclick = async () => { if (!name.value.trim()) { err.textContent = "Give it a name."; return; } go.disabled = true;
-    const body = { name: name.value.trim(), description: desc.value.trim(), guidelines: guide.value };
-    const { error } = isNew ? await sb.from("datasets").insert(body) : await sb.from("datasets").update(body).eq("id", ds.id);
-    if (error) { err.textContent = errText(error); go.disabled = false; return; } closeModal(); toast("Saved"); goHome(); };
-  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: isNew ? "New dataset" : "Dataset settings" }),
+  const votes = h("select", { id: "dsVotes" }, ...[1, 2, 3, 4, 5].map(n => h("option", { value: n, text: n === 1 ? "1 person" : `${n} people` }))); votes.value = String(ds.votes_needed || 2);
+  const hidden = h("input", { type: "checkbox", id: "dsHidden" }); hidden.checked = !!ds.hidden;
+  const err = h("div", { class: "err" }); const go = h("button", { class: "btn primary", type: "submit" }, isNew ? "Create dataset" : "Save changes");
+  const form = h("form", { style: "display:grid;gap:12px" }, h("h2", { text: isNew ? "New dataset" : "Dataset settings" }),
     h("label", { class: "field" }, h("span", { text: "Name" }), name), h("label", { class: "field" }, h("span", { text: "Description" }), desc),
-    h("label", { class: "field" }, h("span", { text: "Guidelines shown to helpers" }), guide), err, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel"))));
+    h("label", { class: "field" }, h("span", { text: "Guidelines shown to helpers" }), guide),
+    h("label", { class: "field" }, h("span", { text: "How many people should check each box in Quick check" }), votes),
+    h("label", { class: "row", for: "dsHidden" }, hidden, h("span", null, h("strong", { text: "Hide from helpers" }), h("div", { class: "small muted", text: "Only admins see a hidden dataset. Use it while you set a dataset up, or to close it when you're done." }))),
+    err, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
+  if (!isNew) form.append(h("div", { class: "panel", style: "border-color:var(--bad)" }, h("strong", { text: "Danger zone" }),
+    h("div", { class: "small muted", text: "Deleting removes the images, the main labels and everyone's answers for this dataset. Download the main labels first (Results → Export)." }),
+    h("div", { class: "row" }, h("button", { class: "btn danger", type: "button", onclick: () => deleteDataset(ds) }, "Delete this dataset…"))));
+  form.addEventListener("submit", async e => { e.preventDefault(); err.textContent = "";
+    if (!name.value.trim()) { err.textContent = "Give it a name."; return; } go.disabled = true;
+    const body = { name: name.value.trim(), description: desc.value.trim(), guidelines: guide.value, votes_needed: +votes.value, hidden: hidden.checked };
+    const { error } = isNew ? await sb.from("datasets").insert(body) : await sb.from("datasets").update(body).eq("id", ds.id);
+    if (error) { err.textContent = errText(error); go.disabled = false; return; }
+    closeModal(); toast(isNew ? "Dataset created. Now add images to it." : "Saved"); goHome(); });
+  openModal(form);
+}
+async function deleteDataset(ds) {
+  closeModal();
+  let imgs; try { imgs = await fetchAll(() => sb.from("images").select("storage_path").eq("dataset_id", ds.id).order("id")); } catch (error) { toast(errText(error)); return; }
+  const ok = await confirmModal({ title: `Delete "${ds.name}"?`, danger: true, confirmLabel: "Delete forever", typeToConfirm: ds.name,
+    body: `This permanently deletes ${imgs.length} images, their main labels, the label history and every helper's answers for this dataset. It can't be undone.` });
+  if (!ok) return;
+  setLoadingPage("Deleting…");
+  const paths = imgs.map(i => i.storage_path);
+  for (let k = 0; k < paths.length; k += 100) { const r = await sb.storage.from("images").remove(paths.slice(k, k + 100)); if (r.error) { toast("Couldn't delete files: " + errText(r.error)); return goHome(); } }
+  const del = await sb.from("datasets").delete().eq("id", ds.id).select("id");
+  if (del.error || !del.data.length) { toast("Couldn't delete the dataset: " + errText(del.error || "not allowed")); return goHome(); }
+  toast(`Deleted "${ds.name}"`); S.ds = null; goHome();
+}
+
+// ---------------------------------------------------------------- manage images (admin)
+async function openManageImages() {
+  setLoadingPage("Loading…");
+  await loadSummary();
+  const layers = await fetchAll(() => sb.from("layers").select("id,image_id,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id"));
+  const layerN = new Map(); for (const l of layers || []) layerN.set(l.image_id, (layerN.get(l.image_id) || 0) + 1);
+  const ansN = new Map(); for (const r of S.summary.values()) ansN.set(r.image_id, (ansN.get(r.image_id) || 0) + r.n);
+  const main = $("#main"); main.replaceChildren();
+  const page = h("div", { class: "page" }); main.append(page);
+  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Images · " + S.ds.name })));
+  page.append(h("div", { class: "small muted", text: `${S.images.length} images. "History" shows every change to an image's main labels and lets you go back to an earlier version. Deleting an image also deletes its labels and everyone's answers on it.` }));
+  const selAll = h("input", { type: "checkbox", id: "selAll", title: "Select all" });
+  const delSel = h("button", { class: "btn sm danger", type: "button", disabled: true }, "Delete selected");
+  const tb = h("tbody");
+  const checks = [];
+  const refresh = () => { const n = checks.filter(c => c.checked).length; delSel.disabled = !n; delSel.textContent = n ? `Delete ${n} selected` : "Delete selected"; };
+  selAll.onchange = () => { checks.forEach(c => (c.checked = selAll.checked)); refresh(); };
+  for (const im of S.images) {
+    const boxes = refBoxes(im), c = {}; boxes.forEach(b => (c[b.label] = (c[b.label] || 0) + 1));
+    const cb = h("input", { type: "checkbox", "aria-label": "Select " + im.filename }); cb.onchange = refresh; cb._im = im; checks.push(cb);
+    tb.append(h("tr", null, h("td", null, cb), h("td", { text: im.filename }), h("td", { class: "mono small", text: `${im.width}×${im.height}` }),
+      h("td", { class: "num", text: c.BAT || 0 }), h("td", { class: "num", text: c.AMBIGUOUS || 0 }), h("td", { class: "num", text: c.NON_BAT || 0 }),
+      h("td", { class: "num", text: ansN.get(im.id) || 0 }), h("td", { class: "num", text: layerN.get(im.id) || 0 }), h("td", { class: "num", text: "v" + ((im.reference && im.reference.version) || 0) }),
+      h("td", null, h("div", { class: "row", style: "flex-wrap:nowrap" },
+        h("button", { class: "btn sm", type: "button", onclick: () => openEditorAsAdmin(im) }, "Edit labels"),
+        h("button", { class: "btn sm", type: "button", onclick: () => historyModal(im) }, "History"),
+        h("button", { class: "btn sm danger", type: "button", onclick: () => deleteImages([im]) }, "Delete")))));
+  }
+  delSel.onclick = () => deleteImages(checks.filter(c => c.checked).map(c => c._im));
+  const tbl = h("table", { class: "t" }, h("thead", null, h("tr", null, h("th", null, selAll), ...["Image", "Size", "Bat", "Not sure", "Non-bat", "Quick answers", "Drawn versions", "Version", ""].map(t => h("th", { text: t })))), tb);
+  page.append(h("div", { class: "row" }, delSel, h("button", { class: "btn sm", type: "button", onclick: () => uploadModal() }, "Add images")), h("div", { class: "table-wrap" }, tbl));
+}
+async function deleteImages(list) {
+  if (!list.length) return;
+  const ok = await confirmModal({ title: list.length === 1 ? `Delete ${list[0].filename}?` : `Delete ${list.length} images?`, danger: true, confirmLabel: "Delete",
+    body: "The image file, its main labels, its label history and everyone's answers on it are deleted. This can't be undone." });
+  if (!ok) return;
+  setLoadingPage("Deleting…");
+  const r = await sb.storage.from("images").remove(list.map(i => i.storage_path));
+  if (r.error) { toast("Couldn't delete files: " + errText(r.error)); }
+  const d = await sb.from("images").delete().in("id", list.map(i => i.id)).select("id");
+  if (d.error) toast("Couldn't delete: " + errText(d.error)); else toast(`Deleted ${d.data.length} image${d.data.length === 1 ? "" : "s"}`);
+  await loadDataset(S.ds); openManageImages();
+}
+async function historyModal(im) {
+  const { data, error } = await sb.from("reference_history").select("id,version,status,boxes,reason,saved_by,saved_at").eq("image_id", im.id).order("version", { ascending: false });
+  if (error) { toast(errText(error)); return; }
+  await loadPeople();
+  const count = bs => { const c = {}; (bs || []).forEach(b => (c[b.label] = (c[b.label] || 0) + 1)); return `${c.BAT || 0} bat · ${c.AMBIGUOUS || 0} not sure · ${c.NON_BAT || 0} non-bat`; };
+  const cur = im.reference || {};
+  const rows = [h("tr", null, h("td", { text: "v" + (cur.version || 0) + " (current)" }), h("td", { text: count(cur.boxes) }), h("td", { text: cur.source || "" }), h("td", { text: cur.updatedAt ? new Date(cur.updatedAt).toLocaleString() : "" }), h("td"))];
+  for (const v of data) rows.push(h("tr", null, h("td", { text: "v" + v.version }), h("td", { text: count(v.boxes) }), h("td", { text: (v.reason ? "replaced by: " + v.reason : "") + (v.saved_by ? " (" + personName(v.saved_by) + ")" : "") }),
+    h("td", { text: new Date(v.saved_at).toLocaleString() }),
+    h("td", null, h("button", { class: "btn sm", type: "button", onclick: async () => {
+      if (!(await confirmModal({ title: `Go back to version ${v.version}?`, body: "The current labels are kept in the history, so you can switch back again later.", confirmLabel: "Restore" }))) return;
+      if (await writeReference(im, v.boxes, "restored v" + v.version)) { toast(`Restored version ${v.version}`); await loadDataset(S.ds); openManageImages(); } } }, "Restore"))));
+  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Label history · " + im.filename }),
+    data.length ? null : h("div", { class: "muted", text: "No earlier versions yet. Every change you make to the main labels (decisions, imports, edits) keeps the previous version here." }),
+    h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Version", "Boxes", "Change", "When", ""].map(t => h("th", { text: t })))), h("tbody", null, ...rows))),
+    h("div", { class: "row" }, h("button", { class: "btn", type: "button", onclick: closeModal }, "Close"))));
+}
+// Admin edits the main labels directly: open the editor on their own copy started from the main labels
+async function openEditorAsAdmin(im) {
+  const { data: mine } = await sb.from("layers").select("id").eq("image_id", im.id).eq("profile_id", S.me.id).maybeSingle();
+  if (mine && !(await confirmModal({ title: "You already have a drawn version of this image", body: "Open your existing version? (Use \"Admin: make this the main labels\" in the editor to apply it.)", confirmLabel: "Open it" }))) return;
+  S.drawStart = "reference";
+  startEditor(im, mine ? null : { from: "reference" }, { exitTo: openManageImages });
+}
+
+// ---------------------------------------------------------------- people & codes (admin)
+async function openPeople() {
+  setLoadingPage("Loading…");
+  const { data: people, error } = await sb.rpc("admin_people");
+  if (error) { toast(errText(error)); return goHome(); }
+  await loadDatasets();
+  const main = $("#main"); main.replaceChildren();
+  const page = h("div", { class: "page" }); main.append(page);
+  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "People & codes" })));
+  const tb = h("tbody");
+  for (const p of people) {
+    const me = p.id === S.me.id;
+    tb.append(h("tr", null,
+      h("td", null, h("strong", { text: p.name }), me ? h("span", { class: "muted", text: " (you)" }) : null),
+      h("td", null, p.is_admin ? h("span", { class: "chip acc", text: "Admin" }) : h("span", { class: "muted", text: "Helper" }), p.locked ? h("span", { class: "chip bad", style: "margin-left:4px", text: "locked (wrong PINs)" }) : null),
+      h("td", { class: "num", text: p.votes }), h("td", { class: "num", text: p.areas }), h("td", { class: "num", text: p.layers }),
+      h("td", { text: p.last_active ? new Date(p.last_active).toLocaleString() : "—" }),
+      h("td", { text: new Date(p.created_at).toLocaleDateString() }),
+      h("td", null, h("div", { class: "row", style: "flex-wrap:nowrap" },
+        me ? null : h("button", { class: "btn sm", type: "button", onclick: () => setAdmin(p) }, p.is_admin ? "Remove admin" : "Make admin"),
+        h("button", { class: "btn sm", type: "button", onclick: () => resetPin(p) }, "Reset PIN"),
+        h("button", { class: "btn sm", type: "button", disabled: !(p.votes + p.areas + p.layers), onclick: () => clearWork(p) }, "Clear answers…"),
+        me ? null : h("button", { class: "btn sm danger", type: "button", onclick: () => removePerson(p) }, "Remove")))));
+  }
+  page.append(h("div", { class: "panel" }, h("strong", { text: `People (${people.length})` }),
+    h("div", { class: "small muted", text: "Helpers sign up themselves with the team code. Reset PIN if someone forgets theirs, Clear answers to discard someone's work, Remove to delete an account and all its answers." }),
+    h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Username", "Role", "Quick answers", "Areas", "Drawn images", "Last active", "Joined", ""].map(t => h("th", { text: t })))), tb))));
+  // codes
+  const team = h("input", { type: "text", id: "newTeam", autocomplete: "off", placeholder: "new team code (at least 4 characters)" });
+  const adm = h("input", { type: "text", id: "newAdmin", autocomplete: "off", placeholder: "new admin code (at least 8 characters)" });
+  const saveCodes = async (which) => {
+    const t = which === "team" ? team.value.trim() : null, a = which === "admin" ? adm.value.trim() : null;
+    if (!(t || a)) { toast("Type the new code first"); return; }
+    if (!(await confirmModal({ title: which === "team" ? "Change the team code?" : "Change the admin code?", body: which === "team" ? "New helpers will need the new code to sign up. People who already have an account are not affected." : "The old admin code stops working. Existing admins stay admins.", confirmLabel: "Change it" }))) return;
+    if (await rpcOk("admin_set_codes", { p_team_code: t, p_admin_code: a })) { toast("Code changed. Write it down: it isn't shown anywhere else."); team.value = adm.value = ""; }
+  };
+  page.append(h("div", { class: "panel" }, h("strong", { text: "Codes" }),
+    h("div", { class: "small muted", text: "Codes are stored scrambled, so they can't be shown here. If you change one, keep the new one somewhere safe." }),
+    h("div", { class: "row" }, team, h("button", { class: "btn", type: "button", onclick: () => saveCodes("team") }, "Change team code")),
+    h("div", { class: "row" }, adm, h("button", { class: "btn", type: "button", onclick: () => saveCodes("admin") }, "Change admin code"))));
+}
+async function setAdmin(p) {
+  const make = !p.is_admin;
+  if (!(await confirmModal({ title: make ? `Make ${p.name} an admin?` : `Remove admin rights from ${p.name}?`, body: make ? "Admins can change the main labels, add and delete images and datasets, and manage people." : "", confirmLabel: make ? "Make admin" : "Remove admin", danger: !make }))) return;
+  if (await rpcOk("admin_set_admin", { p_profile: p.id, p_admin: make })) { toast("Done"); openPeople(); }
+}
+function resetPin(p) {
+  const pin = h("input", { type: "text", id: "rpPin", inputmode: "numeric", maxlength: 4, autocomplete: "off", placeholder: "4 digits" });
+  const err = h("div", { class: "err" });
+  const form = h("form", { style: "display:grid;gap:12px" }, h("h2", { text: "New PIN for " + p.name }),
+    h("div", { class: "small muted", text: "Choose a new 4-digit PIN and tell it to them. It also unlocks the account if it was locked after wrong PINs." }),
+    pin, err, h("div", { class: "row" }, h("button", { class: "btn primary", type: "submit" }, "Set PIN"), h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
+  form.addEventListener("submit", async e => { e.preventDefault(); if (!/^\d{4}$/.test(pin.value)) { err.textContent = "Exactly 4 digits."; return; }
+    if (await rpcOk("admin_reset_pin", { p_profile: p.id, p_pin: pin.value })) { closeModal(); toast(`PIN changed for ${p.name}`); openPeople(); } });
+  openModal(form);
+}
+function clearWork(p) {
+  const sel = h("select", { id: "cwDs" }, h("option", { value: "", text: "All datasets" }), ...S.datasets.map(d => h("option", { value: d.id, text: d.name })));
+  const form = h("form", { style: "display:grid;gap:12px" }, h("h2", { text: `Clear ${p.name}'s answers` }),
+    h("div", { class: "small muted", text: "Deletes their Quick check answers, Find missed bats areas and drawn versions. Their account stays, so they can start again. The main labels are not changed." }),
+    h("label", { class: "field" }, h("span", { text: "Which dataset" }), sel),
+    h("div", { class: "row" }, h("button", { class: "btn danger", type: "submit" }, "Clear answers"), h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
+  form.addEventListener("submit", async e => { e.preventDefault(); closeModal();
+    if (!(await confirmModal({ title: "Are you sure?", body: `${p.name}'s answers in ${sel.value ? sel.selectedOptions[0].text : "all datasets"} will be deleted. This can't be undone.`, danger: true, confirmLabel: "Delete answers" }))) return;
+    const r = await rpcOk("admin_clear_work", { p_profile: p.id, p_dataset: sel.value || null });
+    if (r) { toast(`Deleted ${r.votes} answers, ${r.areas} areas, ${r.layers} drawn versions`); openPeople(); } });
+  openModal(form);
+}
+async function removePerson(p) {
+  if (!(await confirmModal({ title: `Remove ${p.name}?`, danger: true, confirmLabel: "Remove", typeToConfirm: p.name,
+    body: `The account and all of its answers (${p.votes} quick answers, ${p.areas} areas, ${p.layers} drawn images) are deleted. They could sign up again with the team code.` }))) return;
+  if (await rpcOk("admin_delete_person", { p_profile: p.id })) { toast(`Removed ${p.name}`); openPeople(); }
 }
 function uploadModal() {
   const files = h("input", { type: "file", multiple: true, accept: "image/*" });
@@ -1278,7 +1641,7 @@ function exportReference() {
   setTimeout(() => download(base + "_all_annotations.csv", toCsv(rows, CSV_FIELDS), "text/csv"), 400);
 }
 async function exportAnswers(checks) {
-  const { data: votes } = await sb.from("votes").select("image_id,target,box_id,profile_id,answer,fixed_box,created_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id);
+  const votes = await fetchAll(() => sb.from("votes").select("id,image_id,target,box_id,profile_id,answer,fixed_box,created_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id"));
   const rows = (votes || []).map(v => { const im = S.imgById.get(v.image_id) || {}; const b = refBoxes(im).find(x => x.id === v.box_id) || {};
     return { filename: im.filename, box_id: b.aid || v.box_id, label_at_export: b.label || "(removed)", person: personName(v.profile_id), answer: v.answer, fixed_box: v.fixed_box ? [v.fixed_box.x1, v.fixed_box.y1, v.fixed_box.x2, v.fixed_box.y2].map(n => n.toFixed(2)).join(" ") : "", answered_at: v.created_at }; });
   const frows = []; for (const c of checks) for (const b of c.added || []) { const im = S.imgById.get(c.image_id) || {}; frows.push({ filename: im.filename, person: personName(c.profile_id), label: b.label, x1: b.x1.toFixed(2), y1: b.y1.toFixed(2), x2: b.x2.toFixed(2), y2: b.y2.toFixed(2) }); }
@@ -1294,14 +1657,14 @@ function onKey(e) {
   if (/INPUT|TEXTAREA|SELECT/.test(tag)) return;
   if (modalOpen()) { if (e.key === "Escape") closeModal(); return; }
   if (!W || !W.keys) return;
-  if (tag === "BUTTON" && (e.key === "Enter" || e.key === " ")) return;   // let a focused button handle its own Enter/Space
+  if (tag === "BUTTON" && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); e.target.blur(); }   // never re-click a focused answer button
   const k = e.key.toLowerCase();
   if (k === " ") { spaceDown = true; e.preventDefault(); return; }       // hold Space and drag to move the image
   if (k === "+" || k === "=") { const [cw, ch] = stageSize(); zoomAt(V.scale * 1.3, cw / 2, ch / 2); return; }
   if (k === "-") { const [cw, ch] = stageSize(); zoomAt(V.scale / 1.3, cw / 2, ch / 2); return; }
   if (W.keys(e, k)) e.preventDefault();
 }
-window.addEventListener("beforeunload", () => { if (W && W.beforeExit) W.beforeExit(); });
+window.addEventListener("beforeunload", () => { if (W && W.flushLocal) W.flushLocal(); if (W && W.beforeExit) W.beforeExit(); });
 boot().catch(e => { $("#main").replaceChildren(h("div", { class: "page" }, h("div", { class: "err", text: "Something went wrong starting up: " + errText(e) }))); });
 </script>
 </body>
