@@ -126,6 +126,7 @@ body.working { overflow: hidden; } body.working #app { height: 100%; }
   <header class="topbar" id="topbar">
     <button class="brand" id="brand" type="button"><span class="brand-mark" aria-hidden="true"></span><span>Roost Box Annotator</span></button>
     <span class="spacer"></span>
+    <span id="syncBadge" class="chip" hidden></span>
     <span id="who" class="small"></span>
   </header>
   <main id="main" style="flex:1;min-height:0;display:flex;flex-direction:column"></main>
@@ -219,7 +220,7 @@ async function boot() {
   const { data } = await sb.auth.getSession();
   if (data.session) {
     const prof = await loadMyProfile();
-    if (prof) { S.me = prof; return goHome(); }
+    if (prof) { S.me = prof; pump(); return goHome(); }
   }
   renderJoin();
 }
@@ -237,7 +238,9 @@ function renderWho() {
 }
 async function logOut() {
   if (W && W.beforeExit) { try { await W.beforeExit(); } catch {} }
-  W = null; await sb.auth.signOut(); S.me = null; bitmapCache.clear(); renderWho(); renderJoin("login");
+  await flushQueue(); W = null; await sb.auth.signOut(); S.me = null; bitmapCache.clear(); dsCache.clear();
+  try { await caches.delete(IMG_CACHE); } catch {}
+  renderWho(); renderJoin("login");
 }
 
 // Log in (username + PIN) or sign up (team code + new username + PIN). No email, no password.
@@ -289,7 +292,7 @@ function renderJoin(tab) {
         go.disabled = false; go.textContent = label; return;
       }
       lsSet("roost:login", { username: data.name });
-      S.me = data; goHome();
+      S.me = data; pump(); goHome();
     } catch (ex) {
       err.textContent = /rate limit|too many/i.test(errText(ex)) ? "Too many sign-ins from this network right now. Please try again in a few minutes." : "Couldn't connect: " + errText(ex);
       go.disabled = false; go.textContent = label;
@@ -317,10 +320,65 @@ async function loadDatasets() {
   const { data, error } = await sb.from("datasets").select("*").order("created_at");
   if (error) throw error; S.datasets = data || [];
 }
-async function loadDataset(ds) {
+// Image rows (with their main labels) change rarely: reuse them for a few minutes instead of downloading again.
+const dsCache = new Map();   // dataset id -> { at, promise }
+function fetchImages(ds, fresh) {
+  const c = dsCache.get(ds.id);
+  if (!fresh && c && Date.now() - c.at < 10 * 60 * 1000) return c.promise;
+  const promise = fetchAll(() => sb.from("images").select("*").eq("dataset_id", ds.id).order("ord").order("id"));
+  dsCache.set(ds.id, { at: Date.now(), promise }); promise.catch(() => dsCache.delete(ds.id));
+  return promise;
+}
+async function loadDataset(ds, opt = {}) {
   S.ds = ds;
-  S.images = await fetchAll(() => sb.from("images").select("*").eq("dataset_id", ds.id).order("ord").order("id")); S.imgById = new Map(S.images.map(i => [i.id, i]));
+  const [imgs] = await Promise.all([fetchImages(ds, !opt.cached), opt.cached ? flushQueue() : null]);
+  S.images = imgs; S.imgById = new Map(S.images.map(i => [i.id, i]));
   await loadSummary();
+}
+
+// ------------------------------------------------------------------ background saving
+// Answers are saved in the background so the next box appears instantly. The queue is kept in this
+// browser until each write succeeds (it survives a closed tab and is retried on the next visit).
+const Q = { list: lsGet("roost:queue", []), busy: false };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+function qStore() { lsSet("roost:queue", Q.list); syncBadge(); }
+function enqueue(op) { op.qid = uid8(); op.pid = S.me && S.me.id; Q.list.push(op); qStore(); pump(); }
+function syncBadge() {
+  const el = $("#syncBadge"); if (!el) return;
+  const n = Q.list.filter(o => S.me && o.pid === S.me.id).length;
+  el.textContent = !n ? "" : navigator.onLine === false ? `Offline · ${n} waiting to save` : `Saving ${n}…`;
+  el.className = "chip " + (n ? (Q.failing ? "bad" : "warn") : ""); el.hidden = !n;
+}
+async function pump() {
+  if (Q.busy || !S.me) return; Q.busy = true; let fails = 0;
+  try {
+    while (Q.list.length) {
+      const op = Q.list.find(o => o.pid === S.me.id); if (!op) break;
+      let error = null;
+      try { ({ error } = op.kind === "delete" ? await sb.from(op.table).delete().match(op.match) : await sb.from(op.table).upsert(op.row, { onConflict: op.conflict })); }
+      catch (e) { error = { message: errText(e), network: true }; }
+      if (error && !error.network && /^(23|42)/.test(error.code || "")) {   // refused by the database: retrying won't help
+        Q.list.splice(Q.list.indexOf(op), 1); qStore(); toast("One answer couldn't be saved: " + errText(error)); continue; }
+      if (error) { fails++; Q.failing = fails >= 2; syncBadge(); if (fails >= 6) break; await sleep(Math.min(10000, 600 * 2 ** fails)); continue; }
+      fails = 0; Q.failing = false; Q.list.splice(Q.list.indexOf(op), 1); qStore();
+    }
+  } finally { Q.busy = false; syncBadge(); }
+}
+async function flushQueue(maxMs = 8000) {
+  pump(); const t0 = Date.now();
+  while (S.me && Q.list.some(o => o.pid === S.me.id) && Date.now() - t0 < maxMs) { await sleep(80); if (!Q.busy) pump(); }
+}
+window.addEventListener("online", () => pump());
+
+// Images never change once uploaded (each upload gets a new path), so keep them on this device.
+const IMG_CACHE = "roost-images-v1", inflight = new Map();
+async function imageBlob(path) {
+  const key = location.origin + "/__roost_img__/" + encodeURIComponent(path);
+  try { const c = await caches.open(IMG_CACHE); const hit = await c.match(key); if (hit) return await hit.blob(); } catch {}
+  const { data, error } = await sb.storage.from("images").download(path);
+  if (error) throw error;
+  try { const c = await caches.open(IMG_CACHE); await c.put(key, new Response(data, { headers: { "content-type": data.type || "image/jpeg" } })); } catch {}
+  return data;
 }
 async function loadSummary() {
   const data = await fetchAll(() => sb.rpc("vote_summary", { p_dataset: S.ds.id }));
@@ -358,11 +416,17 @@ async function rawBitmap(blob) {   // ignore EXIF rotation: copy bytes, set Orie
       if (m === 0xDA) break; p += 2 + len; } }
   return createImageBitmap(new Blob([buf], { type: "image/jpeg" }));
 }
-async function getImage(img) {
+function getImage(img) {
   const key = img.storage_path + "|" + img.orient;
-  if (bitmapCache.has(key)) { const v = bitmapCache.get(key); bitmapCache.delete(key); bitmapCache.set(key, v); return v; }
-  const { data, error } = await sb.storage.from("images").download(img.storage_path);
-  if (error) throw error;
+  if (bitmapCache.has(key)) { const v = bitmapCache.get(key); bitmapCache.delete(key); bitmapCache.set(key, v); return Promise.resolve(v); }
+  if (inflight.has(key)) return inflight.get(key);   // already being downloaded (e.g. pre-loaded)
+  const p = decodeImage(img, key).finally(() => inflight.delete(key));
+  inflight.set(key, p); return p;
+}
+// pre-load images in the background so the next one opens instantly
+function preload(imgs) { for (const im of imgs.slice(0, 3)) if (im) getImage(im).catch(() => {}); }
+async function decodeImage(img, key) {
+  const data = await imageBlob(img.storage_path);
   const bmp = img.orient === "none" ? await rawBitmap(data) : await createImageBitmap(data);
   const c = document.createElement("canvas"); c.width = 64; c.height = 64; const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(bmp, 0, 0, 64, 64);
   let gray = false; try { const d = x.getImageData(0, 0, 64, 64).data; let m = 0; for (let k = 0; k < d.length; k += 4) m = Math.max(m, Math.abs(d[k] - d[k + 1]), Math.abs(d[k + 1] - d[k + 2])); gray = m < 12; } catch {}
@@ -526,11 +590,12 @@ function workShell(title, opts = {}) {
 function setMsg(t) { const m = $("#stageMsg"); if (m) m.textContent = t || ""; }
 async function exitWork() {
   if (W && W.beforeExit) await W.beforeExit();
+  await flushQueue(3000);
   const to = W && W.exitTo; W = null; document.body.classList.remove("working");
   if (to) return to();
   if (S.ds) await refreshAndHome(); else goHome();
 }
-async function refreshAndHome() { try { await loadSummary(); } catch {} goHome(); }
+async function refreshAndHome() { goHome(); }
 
 // ------------------------------------------------------------------ HOME
 async function goHome() {
@@ -540,11 +605,14 @@ async function goHome() {
   page.append(h("div", { class: "hero" }, h("h1", { text: `Hi ${S.me.name}` }),
     h("p", { text: "Pick a dataset and a task. Everything you do is saved as your own answers; nobody's labels get overwritten." })));
   const holder = h("div", { class: "cards" }, h("div", { class: "muted", text: "Loading datasets…" })); page.append(holder);
-  try { await loadDatasets(); await loadPeople(); } catch (e) { holder.replaceChildren(h("div", { class: "err", text: "Couldn't load datasets: " + errText(e) })); return; }
+  let ov = new Map();
+  try { const [, , o] = await Promise.all([loadDatasets(), loadPeople(), sb.rpc("dataset_overview")]); if (o.error) throw o.error; ov = new Map((o.data || []).map(r => [r.dataset_id, r])); }
+  catch (e) { holder.replaceChildren(h("div", { class: "err", text: "Couldn't load datasets: " + errText(e) })); return; }
   holder.replaceChildren();
   if (!S.datasets.length) holder.append(h("div", { class: "panel" }, h("strong", { text: "No datasets yet." }),
     h("span", { class: "muted", text: S.me.is_admin ? "Create one with the button below." : "The admin hasn't added any images yet. Check back later." })));
-  for (const ds of S.datasets) holder.append(await datasetCard(ds));
+  for (const ds of S.datasets) holder.append(datasetCard(ds, ov.get(ds.id) || { images: 0, to_check: 0, checked: 0, mine: 0 }));
+  if (S.datasets.length === 1) fetchImages(S.datasets[0]).catch(() => {});   // get the image list ready before a task is opened
   if (S.me.is_admin) page.append(h("div", { class: "panel" }, h("strong", { text: "Admin" }),
     h("div", { class: "row" },
       h("button", { class: "btn primary", type: "button", onclick: () => datasetModal(null) }, "New dataset"),
@@ -556,17 +624,13 @@ async function goHome() {
     h("div", null, h("b", { text: "Draw boxes: " }), "the full editor. Label an image yourself, or start from someone's labels and correct them. Your copy is saved separately.")));
   if (!S.me.is_admin) page.append(h("div", { class: "row small" }, h("button", { class: "btn sm ghost", type: "button", onclick: adminCodeModal }, "Project admin? Unlock admin tools")));
 }
-async function datasetCard(ds) {
-  S.ds = ds; if (!S.me) return h("div");
-  let imgs = [], summ = [];
-  try {
-    [imgs, summ] = await Promise.all([fetchAll(() => sb.from("images").select("id,reference").eq("dataset_id", ds.id).order("id")), fetchAll(() => sb.rpc("vote_summary", { p_dataset: ds.id }))]);
-  } catch {}
-  const sm = new Map(summ.map(r => [r.image_id + "|" + r.target + "|" + r.box_id, r]));
-  let total = 0, done = 0, mine = 0;
-  for (const im of imgs) for (const b of refBoxes(im)) if (isCheckable(b)) { total++; const r = sm.get(im.id + "|ref|" + b.id); if (b.dec || (r && r.n >= votesNeeded())) done++; if (r && r.mine) mine++; }
+function datasetCard(ds, ov) {
+  if (!S.me) return h("div");
+  const imgs = { length: ov.images }, total = ov.to_check, done = ov.checked, mine = ov.mine;
   const pct = total ? Math.round(100 * done / total) : 0;
-  const open = async fn => { try { await loadDataset(ds); fn(); } catch (e) { toast("Couldn't open: " + errText(e)); } };
+  let opening = false;
+  const open = async fn => { if (opening) return; opening = true; setLoadingPage("Opening " + ds.name + "…");
+    try { await loadDataset(ds, { cached: true }); fn(); } catch (e) { toast("Couldn't open: " + errText(e)); goHome(); } finally { opening = false; } };
   const card = h("div", { class: "card" },
     h("div", null, h("h3", { text: ds.name }), ds.hidden ? h("span", { class: "chip warn", text: "Hidden from helpers" }) : null, ds.description ? h("div", { class: "small muted", text: ds.description }) : null),
     !imgs.length ? h("div", { class: "small muted", text: S.me.is_admin ? "No images yet. Use Add images below." : "No images yet." }) : null,
@@ -677,37 +741,32 @@ async function startQuickCheck() {
     if (W.cur !== it) return;   // the person moved on while this image was loading
     viewBox(it.box, W.pic.bmp.width, W.pic.bmp.height, sameImg && animate);
     // preload the next image
-    const nx = q.round.slice(i + 1).find(x => x.img.id !== it.img.id); if (nx) getImage(nx.img).catch(() => {});
+    const nextImgs = []; for (const x of q.round.slice(i + 1)) if (x.img.id !== it.img.id && !nextImgs.includes(x.img)) nextImgs.push(x.img); preload(nextImgs.slice(0, 2));
   }
   async function answer(ans) {
     const it = W.cur; if (!it || fixing || busy || W.picId !== it.img.id) return;   // never answer a box that isn't on screen yet
     if (ans === "off") { fixing = Object.assign({}, it.box); answers.hidden = true; fixRow.hidden = false; qtext.textContent = "Fix the box"; requestDraw(); return; }
     await submit(it, ans, null);
   }
-  async function submit(it, ans, fixed) {
-    if (busy) return; busy = true;
-    const row = { image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id, answer: ans, fixed_box: fixed };
-    const { error } = await sb.from("votes").upsert(row, { onConflict: "image_id,target,box_id,profile_id" });
-    busy = false;
-    if (error) { toast("Couldn't save your answer: " + errText(error)); return; }
+  function submit(it, ans, fixed) {
+    if (busy) return; busy = true; setTimeout(() => (busy = false), 120);   // ignore an accidental double press
+    enqueue({ table: "votes", conflict: "image_id,target,box_id,profile_id", row: { image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id, answer: ans, fixed_box: fixed } });
     if (!history.includes(it)) { history.push(it); done++; }
     show(idx + 1, true);
   }
   function saveFix() { const f = normBox(fixing); fixing = null; answers.hidden = false; fixRow.hidden = true; qtext.textContent = "Is the box in the middle a bat?";
     submit(W.cur, "off", { x1: f.x1, y1: f.y1, x2: f.x2, y2: f.y2 }); }
   function cancelFix() { fixing = null; answers.hidden = false; fixRow.hidden = true; qtext.textContent = "Is the box in the middle a bat?"; requestDraw(); }
-  async function undoLast() {
-    if (busy || fixing) return; const it = history.pop(); if (!it) return; busy = true;
-    const { error } = await sb.from("votes").delete().match({ image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id });
-    busy = false;
-    if (error) { history.push(it); toast("Couldn't undo: " + errText(error)); return; }
+  function undoLast() {
+    if (busy || fixing) return; const it = history.pop(); if (!it) return;
+    enqueue({ table: "votes", kind: "delete", match: { image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id } });
     done--; show(q.round.indexOf(it), true);
   }
   function finish() {
     finished = true; W.cur = null; requestDraw(); answers.hidden = true;
     qtext.textContent = `Done — ${done} boxes checked. Thank you!`;
     hint.replaceChildren(h("div", { class: "row", style: "justify-content:center" },
-      h("button", { class: "btn primary", type: "button", onclick: async () => { await loadSummary(); startQuickCheck(); } }, "Do another round"),
+      h("button", { class: "btn primary", type: "button", onclick: async () => { await flushQueue(); await loadSummary(); startQuickCheck(); } }, "Do another round"),
       h("button", { class: "btn", type: "button", onclick: () => exitWork() }, "Back to datasets")));
   }
   if (!lsGet("roost:seenQuickHelp", false)) { quickHelp(); lsSet("roost:seenQuickHelp", true); }
@@ -857,12 +916,12 @@ async function startFindMissed() {
     upd();
     if (W.picId !== it.img.id) { setMsg("Loading image…"); W.picId = null; try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load: " + errText(e)); return; } setMsg(""); viewFit(W.pic.bmp.width, W.pic.bmp.height, false); }
     viewRect(pad(it.area, it.img), W.pic.bmp.width, W.pic.bmp.height, true); upd();
+    const ahead = []; for (const x of queue.slice(qi + 1)) if (x.img.id !== it.img.id && !ahead.includes(x.img)) { ahead.push(x.img); if (ahead.length === 2) break; } preload(ahead);
   }
   async function saveCurrent() {
     const it = queue[qi]; if (!it) return true;
     const body = added.map(b => ({ id: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 }));
-    const { error } = await sb.from("area_checks").upsert({ image_id: it.img.id, area: it.area.i, profile_id: S.me.id, added: body }, { onConflict: "image_id,area,profile_id" });
-    if (error) { toast("Couldn't save: " + errText(error)); return false; }
+    enqueue({ table: "area_checks", conflict: "image_id,area,profile_id", row: { image_id: it.img.id, area: it.area.i, profile_id: S.me.id, added: body, created_at: new Date().toISOString() } });
     if (!mine.has(it.key)) doneN++;
     mine.set(it.key, body); try { localStorage.removeItem(dk(it)); } catch {} return true;
   }
@@ -1149,6 +1208,7 @@ async function startEditor(im, start, opts = {}) {
   setMsg("Loading image…");
   try { W.pic = await getImage(im); } catch (e) { setMsg("Couldn't load: " + errText(e)); return; }
   setMsg(""); viewFit(W.pic.bmp.width, W.pic.bmp.height, false);
+  preload([S.images[pos + 1], S.images[pos - 1]]);
   if (restored) { dirty = true; toast("Restored changes that hadn't been saved"); save(); }
 }
 
