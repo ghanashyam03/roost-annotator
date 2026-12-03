@@ -743,7 +743,9 @@ async function startFindMissed() {
   const imgOrder = seededShuffle(S.images, S.me.id + "find"), imgPos = new Map(imgOrder.map((im, i) => [im.id, i]));
   const queue = [];
   for (const im of imgOrder) for (const a of areasOf(im)) { const k = im.id + "|" + a.i; if (!mine.has(k)) queue.push({ img: im, area: a, key: k, n: cnt.get(k) || 0 }); }
-  queue.sort((a, b) => (a.n >= 2) - (b.n >= 2));   // areas fewer than 2 people have finished come first; image order kept
+  // boxes added in an area but not yet saved (tab closed) are kept in this browser; those areas come back first
+  const dk = it => "roost:area:" + S.me.id + ":" + it.key, hasDraft = it => !!(lsGet(dk(it), null) || []).length;
+  queue.sort((a, b) => (hasDraft(b) - hasDraft(a)) || ((a.n >= 2) - (b.n >= 2)));   // then areas fewer than 2 people have finished; image order kept
   if (!queue.length) { toast("You've looked at every area of every image. Thank you!"); return goHome(); }
   const defSize = batSize();
 
@@ -799,6 +801,7 @@ async function startFindMissed() {
   const pushUndo = () => { undoS.push(JSON.stringify(added)); if (undoS.length > 100) undoS.shift(); };
   function upd() {
     const it = queue[qi];
+    if (it && !saving) { if (added.length) lsSet(dk(it), added); else try { localStorage.removeItem(dk(it)); } catch {} }
     if (it) progTxt.textContent = `Image ${imgPos.get(it.img.id) + 1} of ${S.images.length} · area ${it.area.i + 1} of ${it.area.n} · ${doneN} done`;
     count.textContent = added.length ? `${added.length} box${added.length > 1 ? "es" : ""} added in this area` : "";
     nextBtn.textContent = added.length ? "Save · next area" : "Nothing missing · next area";
@@ -848,7 +851,10 @@ async function startFindMissed() {
   async function show() {
     const it = queue[qi]; sel = -1; undoS = []; draft = null;
     if (!it) { W.pic = null; requestDraw(); ui.foot.replaceChildren(h("div", { class: "qtext", text: `All areas done (${doneN} this session). Thank you!` }), h("div", { class: "row", style: "justify-content:center" }, h("button", { class: "btn primary", type: "button", onclick: () => exitWork() }, "Back to datasets"))); return; }
-    added = JSON.parse(JSON.stringify(mine.get(it.key) || [])); upd();
+    const draftArea = lsGet(dk(it), null);
+    added = JSON.parse(JSON.stringify(mine.get(it.key) || (draftArea && draftArea.length ? draftArea : null) || []));
+    if (!mine.has(it.key) && added.length) toast("Restored boxes you added here last time");
+    upd();
     if (W.picId !== it.img.id) { setMsg("Loading image…"); W.picId = null; try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load: " + errText(e)); return; } setMsg(""); viewFit(W.pic.bmp.width, W.pic.bmp.height, false); }
     viewRect(pad(it.area, it.img), W.pic.bmp.width, W.pic.bmp.height, true); upd();
   }
@@ -858,7 +864,7 @@ async function startFindMissed() {
     const { error } = await sb.from("area_checks").upsert({ image_id: it.img.id, area: it.area.i, profile_id: S.me.id, added: body }, { onConflict: "image_id,area,profile_id" });
     if (error) { toast("Couldn't save: " + errText(error)); return false; }
     if (!mine.has(it.key)) doneN++;
-    mine.set(it.key, body); return true;
+    mine.set(it.key, body); try { localStorage.removeItem(dk(it)); } catch {} return true;
   }
   async function nextArea() {
     if (saving || !queue[qi]) return; saving = true; nextBtn.disabled = true;
