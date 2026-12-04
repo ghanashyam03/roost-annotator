@@ -628,6 +628,15 @@ async function goHome() {
   let ov = new Map();
   try { const [, , o] = await Promise.all([loadDatasets(), loadPeople(), sb.rpc("dataset_overview")]); if (o.error) throw o.error; ov = new Map((o.data || []).map(r => [r.dataset_id, r])); }
   catch (e) { holder.replaceChildren(h("div", { class: "err", text: "Couldn't load datasets: " + errText(e) })); return; }
+  if (S.me.is_admin) {
+    const stale = S.datasets.filter(d => d.auto_labels && ov.get(d.id) && ov.get(d.id).last_work && (!d.auto_labels_at || new Date(ov.get(d.id).last_work) > new Date(d.auto_labels_at)));
+    if (stale.length) {
+      holder.replaceChildren(h("div", { class: "muted", text: "Updating main labels from everyone's work…" }));
+      let total = 0; for (const d of stale) { try { total += await autoUpdateLabels(d); } catch (e) { toast("Couldn't update " + d.name + ": " + errText(e)); } }
+      if (total) toast(`Main labels updated on ${total} image${total === 1 ? "" : "s"} from everyone's work`);
+      try { const [, o] = await Promise.all([loadDatasets(), sb.rpc("dataset_overview")]); ov = new Map((o.data || []).map(r => [r.dataset_id, r])); } catch {}
+    }
+  }
   holder.replaceChildren();
   if (!S.datasets.length) holder.append(h("div", { class: "panel" }, h("strong", { text: "No datasets yet." }),
     h("span", { class: "muted", text: S.me.is_admin ? "Create one with the button below." : "The admin hasn't added any images yet. Check back later." })));
@@ -658,10 +667,11 @@ function datasetCard(ds, ov) {
     h("div", { class: "progress" }, h("i", { style: `width:${pct}%` })),
     total ? h("button", { class: "task main", type: "button", onclick: () => open(startQuickCheck) }, h("strong", { text: "Quick check" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Is this a bat? One box at a time." }))
       : imgs.length ? h("div", { class: "task", style: "cursor:default;opacity:.75" }, h("strong", { text: "Quick check · not open yet" }), h("span"),
-        h("span", { class: "muted", text: S.me.is_admin ? "Quick check asks people to confirm the main labels, and this dataset has none yet. Import labels, or once people have drawn images use Results → Combine everyone's work → Make these the main labels." : "Opens once this dataset has labels to check. Until then, use Find missed bats or Draw boxes." })) : null,
+        h("span", { class: "muted", text: S.me.is_admin ? (ds.auto_labels ? "Quick check asks people to confirm the main labels. They are built automatically from everyone's drawn boxes and taps, so it opens as soon as someone has drawn or tapped bats." : "Quick check asks people to confirm the main labels, and this dataset has none yet. Import labels or switch on automatic main labels in Settings.") : "Opens once this dataset has labels to check. Until then, use Find missed bats or Draw boxes." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(startFindMissed) }, h("strong", { text: "Find missed bats" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Tap bats that have no box." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(openDrawPicker) }, h("strong", { text: "Draw boxes" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Label an image, or correct someone's labels." })) : null);
   if (ds.guidelines) card.append(h("details", null, h("summary", { class: "small", text: "Guidelines" }), h("div", { class: "small", style: "white-space:pre-wrap;margin-top:6px", text: ds.guidelines })));
+  if (S.me.is_admin) card.append(h("div", { class: "small muted", text: ds.auto_labels ? `Main labels: built automatically from everyone's work${ds.auto_labels_at ? " · updated " + new Date(ds.auto_labels_at).toLocaleString() : ""}` : "Main labels: managed by you (imported / your decisions)" }));
   if (S.me.is_admin) card.append(h("div", { class: "row" },
     h("button", { class: "btn sm", type: "button", onclick: () => open(openResults) }, "Results"),
     h("button", { class: "btn sm", type: "button", onclick: () => open(openStats) }, "Activity & stats"),
@@ -1393,8 +1403,11 @@ function computeConsensus(act, opt = {}) {
     return { x1: med("x1"), y1: med("y1"), x2: med("x2"), y2: med("y2") }; };
   const out = new Map(S.images.map(im => [im.id, []]));
   let added = 0, removed = 0, relabelled = 0, kept = 0, low = 0, unchecked = 0;
+  const ADMIN_DEC = new Set(["kept", "changed", "added"]);   // boxes you decided in Results stay exactly as you decided
   groups.forEach((g, i) => {
     const r = res[i], refBox = g.c.members.find(m => m.src === MAIN);
+    if (refBox && ADMIN_DEC.has(refBox.box.dec)) { kept++; out.get(g.im.id).push(Object.assign({}, refBox.box, { conf: 1, support: ["your decision"], voters: g.ballots.size })); return; }
+    if (!refBox && ((g.im.reference && g.im.reference.dismissed) || []).some(d => matches(d, g.c.rep))) return;   // a missed bat you rejected
     if (r.label === "NOT") { if (refBox) removed++; return; }
     const geo = []; for (const [who, b] of g.ballots) if (b.box && b.label !== "NOT") geo.push({ who, box: b.box });
     const box = geo.length ? medianBox(geo) : { x1: g.c.rep.x1, y1: g.c.rep.y1, x2: g.c.rep.x2, y2: g.c.rep.y2 };
@@ -1462,12 +1475,28 @@ function consensusBundle(cons) {
         return { annotation_id: id, label: b.label, class_label: b.label, x_center: b.xc !== undefined ? b.xc : (b.x1 + b.x2) / 2, y_center: b.yc !== undefined ? b.yc : (b.y1 + b.y2) / 2, bbox_x1: b.x1, bbox_y1: b.y1, bbox_x2: b.x2, bbox_y2: b.y2, confidence: typeof b.conf === "number" ? +b.conf.toFixed(3) : "HIGH", notes: typeof b.conf === "number" ? "consensus" : (b.notes || "manual_box") }; }) }; });
   return { kind: "roost-reference-export", dataset: S.ds.name, exported_at: new Date().toISOString(), source: "combined labels", images };
 }
+// combined boxes -> main-label boxes for one image (non-bat regions of the main labels are kept)
+function consensusToRef(cons, im) {
+  return (cons.byImage.get(im.id) || []).map(b => { const o = { id: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, conf: "HIGH", notes: b.notes && b.dec ? b.notes : "consensus" };
+    for (const k of ["aid", "xc", "yc", "dec", "by"]) if (b[k] !== undefined) o[k] = b[k]; return o; }).concat(refBoxes(im).filter(b => !isCheckable(b)));
+}
+const sameBoxes = (a, b) => { const key = l => JSON.stringify(l.map(x => [x.id, x.label, +(+x.x1).toFixed(2), +(+x.y1).toFixed(2), +(+x.x2).toFixed(2), +(+x.y2).toFixed(2)]).sort()); return key(a) === key(b); };
+// Datasets set to "automatic main labels": rebuild the main labels from everyone's work (only images that changed).
+async function autoUpdateLabels(ds) {
+  S.ds = ds; dsCache.delete(ds.id);
+  S.images = await fetchImages(ds, true); S.imgById = new Map(S.images.map(i => [i.id, i]));
+  await Promise.all([loadSummary(), loadPeople()]);
+  const act = await loadActivity(), cons = computeConsensus(act, { useMain: false });
+  let n = 0;
+  for (const im of S.images) { const next = consensusToRef(cons, im); if (sameBoxes(next, refBoxes(im))) continue; if (await writeReference(im, next, "automatic (everyone's work)")) n++; }
+  await sb.from("datasets").update({ auto_labels_at: new Date().toISOString() }).eq("id", ds.id);
+  return n;
+}
 async function applyConsensus(cons) {
   if (!(await confirmModal({ title: "Replace the main labels with the combined labels?", body: `This updates the main labels of all ${S.images.length} images (bat and not-sure boxes; non-bat regions stay). Every image's current labels are kept in Manage images → History, so you can restore them.`, confirmLabel: "Replace main labels", typeToConfirm: "replace" }))) return;
   setLoadingPage("Updating main labels…"); let n = 0;
   for (const im of S.images) {
-    const boxes = (cons.byImage.get(im.id) || []).map(b => { const o = { id: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, conf: "HIGH", notes: "consensus", dec: "consensus" }; if (b.aid) o.aid = b.aid; if (b.xc !== undefined) { o.xc = b.xc; o.yc = b.yc; } return o; });
-    if (await writeReference(im, boxes.concat(refBoxes(im).filter(b => !isCheckable(b))), "combined labels")) n++;
+    if (await writeReference(im, consensusToRef(cons, im), "combined labels")) n++;
   }
   toast(`Main labels updated on ${n} images`); await loadDataset(S.ds); openResults();
 }
@@ -1741,6 +1770,7 @@ function datasetModal(ds) {
   const guide = h("textarea", { id: "dsGuide", rows: 6, placeholder: "What counts as a bat? When to use Not sure?" }); guide.value = ds.guidelines || "";
   const votes = h("select", { id: "dsVotes" }, ...[1, 2, 3, 4, 5].map(n => h("option", { value: n, text: n === 1 ? "1 person" : `${n} people` }))); votes.value = String(ds.votes_needed || 2);
   const hidden = h("input", { type: "checkbox", id: "dsHidden" }); hidden.checked = !!ds.hidden;
+  const auto = h("input", { type: "checkbox", id: "dsAuto" }); auto.checked = isNew ? true : ds.auto_labels !== false;
   const owner = h("select", { id: "dsOwner" }, h("option", { value: "", text: "Nobody in particular" }), ...[...S.people.values()].sort((a, b) => a.name.localeCompare(b.name)).map(p => h("option", { value: p.id, text: p.name })));
   owner.value = ds.labels_by || (isNew ? S.me.id : "");
   const err = h("div", { class: "err" }); const go = h("button", { class: "btn primary", type: "submit" }, isNew ? "Create dataset" : "Save changes");
@@ -1749,6 +1779,7 @@ function datasetModal(ds) {
     h("label", { class: "field" }, h("span", { text: "Guidelines shown to helpers" }), guide),
     h("label", { class: "field" }, h("span", { text: "How many people should check each box in Quick check" }), votes),
     h("label", { class: "field" }, h("span", { text: "Whose labels are the main labels" }), owner, h("span", { class: "small muted", style: "font-weight:400", text: "Shown as the author in Results, and their vote in Combine everyone's work." })),
+    h("label", { class: "row", for: "dsAuto" }, auto, h("span", null, h("strong", { text: "Build the main labels automatically from everyone's work" }), h("div", { class: "small muted", text: "Everyone's drawn boxes, taps and Quick check answers are combined into the main labels, updated whenever an admin opens the app. Your decisions in Results are kept. Switch off to manage the main labels yourself (for example after importing labels)." }))),
     h("label", { class: "row", for: "dsHidden" }, hidden, h("span", null, h("strong", { text: "Hide from helpers" }), h("div", { class: "small muted", text: "Only admins see a hidden dataset. Use it while you set a dataset up, or to close it when you're done." }))),
     err, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
   if (!isNew) form.append(h("div", { class: "panel", style: "border-color:var(--bad)" }, h("strong", { text: "Danger zone" }),
@@ -1756,7 +1787,7 @@ function datasetModal(ds) {
     h("div", { class: "row" }, h("button", { class: "btn danger", type: "button", onclick: () => deleteDataset(ds) }, "Delete this dataset…"))));
   form.addEventListener("submit", async e => { e.preventDefault(); err.textContent = "";
     if (!name.value.trim()) { err.textContent = "Give it a name."; return; } go.disabled = true;
-    const body = { name: name.value.trim(), description: desc.value.trim(), guidelines: guide.value, votes_needed: +votes.value, hidden: hidden.checked, labels_by: owner.value || null };
+    const body = { name: name.value.trim(), description: desc.value.trim(), guidelines: guide.value, votes_needed: +votes.value, hidden: hidden.checked, labels_by: owner.value || null, auto_labels: auto.checked };
     const { error } = isNew ? await sb.from("datasets").insert(body) : await sb.from("datasets").update(body).eq("id", ds.id);
     if (error) { err.textContent = errText(error); go.disabled = false; return; }
     closeModal(); toast(isNew ? "Dataset created. Now add images to it." : "Saved"); goHome(); });
@@ -1978,7 +2009,7 @@ function importModal() {
       if (v.w && v.h && v.w === im.height && v.h === im.width && im.width !== im.height) { await sb.from("images").update({ orient: "none", width: v.w, height: v.h }).eq("id", im.id); im.orient = "none"; im.width = v.w; im.height = v.h; }
       if (v.imageId && v.imageId !== im.image_key) await sb.from("images").update({ image_key: v.imageId }).eq("id", im.id);
       if (await writeReference(im, v.boxes, "import")) n++; out.textContent = `Imported ${n}…`; }
-    if (n && !S.ds.labels_by) { await sb.from("datasets").update({ labels_by: S.me.id }).eq("id", S.ds.id); S.ds.labels_by = S.me.id; }
+    if (n) { const upd = { auto_labels: false }; if (!S.ds.labels_by) upd.labels_by = S.me.id; await sb.from("datasets").update(upd).eq("id", S.ds.id); Object.assign(S.ds, upd); }
     out.textContent = `Imported labels for ${n} images.`; await loadDataset(S.ds); };
   openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Import labels" }),
     h("div", { class: "small muted", text: "Per-image JSON files from the desktop annotator (annotations/*.json) or a CSV with filename, label and bbox_x1…bbox_y2. Matched by file name; they become the main labels people check." }),
