@@ -85,6 +85,9 @@ body.working { overflow: hidden; } body.working #app { height: 100%; }
 .stage { position: relative; overflow: hidden; touch-action: none; min-height: 0; cursor: grab; }
 .stage.draw { cursor: crosshair; } .stage.tap { cursor: cell; } .stage.panning { cursor: grabbing; }
 .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+.pixinfo { position: absolute; left: 8px; bottom: 8px; z-index: 2; pointer-events: none; background: rgba(8,12,11,.85); color: #E6F2EC; border: 1px solid #2c3834;
+  border-radius: 6px; padding: 3px 8px; font: 12px/1.4 var(--font-mono); font-variant-numeric: tabular-nums; white-space: pre; }
+.pixinfo .sw2 { display: inline-block; width: 10px; height: 10px; border: 1px solid #fff; vertical-align: -1px; margin-right: 6px; }
 .stage-msg { position: absolute; inset: 0; display: grid; place-items: center; pointer-events: none; text-align: center; padding: 16px; color: var(--stage-ink); }
 .side { width: 280px; background: var(--panel); color: var(--fg); border-left: 1px solid var(--line); overflow: auto; padding: 12px; display: flex; flex-direction: column; gap: 12px; }
 .side > * { flex-shrink: 0; }
@@ -431,12 +434,26 @@ async function decodeImage(img, key) {
   const c = document.createElement("canvas"); c.width = 64; c.height = 64; const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(bmp, 0, 0, 64, 64);
   let gray = false; try { const d = x.getImageData(0, 0, 64, 64).data; let m = 0; for (let k = 0; k < d.length; k += 4) m = Math.max(m, Math.abs(d[k] - d[k + 1]), Math.abs(d[k + 1] - d[k + 2])); gray = m < 12; } catch {}
   const v = { bmp, gray, data: null, display: bmp, adjKey: "" };
+  requestIdle(() => { try { pixels(v); } catch {} });   // ready before the cursor gets there
   bitmapCache.set(key, v);
   // keep memory bounded (phones): at most ~40 megapixels of decoded images, never fewer than the current one
   const px = () => [...bitmapCache.values()].reduce((n, e) => n + e.bmp.width * e.bmp.height, 0);
   while (bitmapCache.size > 1 && (bitmapCache.size > 8 || px() > 40e6)) { const k0 = bitmapCache.keys().next().value; const old = bitmapCache.get(k0); bitmapCache.delete(k0); if (W && W.pic === old) { bitmapCache.set(k0, old); break; } }
   return v;
 }
+// The pixel value under the cursor, read from the original image (not the contrast/palette view).
+function showPixel(el, sx, sy) {
+  const p = W && W.pic; if (!p || (W.cur && W.picId !== W.cur.img.id)) { el.hidden = true; return; }
+  const [fx, fy] = toImg(sx, sy), x = Math.floor(fx), y = Math.floor(fy), w = p.bmp.width, hh = p.bmp.height;
+  if (x < 0 || y < 0 || x >= w || y >= hh) { el.hidden = true; return; }
+  if (!p.data) { el.hidden = false; el.textContent = `x ${x}  y ${y}`; requestIdle(() => pixels(p)); return; }
+  const d = p.data.data, i = (y * w + x) * 4;
+  let s9 = 0, n9 = 0; for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= hh) continue; const j = (yy * w + xx) * 4; s9 += (d[j] + d[j + 1] + d[j + 2]) / 3; n9++; }
+  el.hidden = false; el.replaceChildren(h("span", { class: "sw2", style: `background:rgb(${d[i]},${d[i + 1]},${d[i + 2]})` }),
+    p.gray ? `x ${String(x).padStart(4)}  y ${String(y).padStart(4)}   value ${String(d[i]).padStart(3)}   3×3 avg ${String(Math.round(s9 / n9)).padStart(3)}`
+           : `x ${String(x).padStart(4)}  y ${String(y).padStart(4)}   R ${String(d[i]).padStart(3)} G ${String(d[i + 1]).padStart(3)} B ${String(d[i + 2]).padStart(3)}   3×3 avg ${String(Math.round(s9 / n9)).padStart(3)}`);
+}
+const requestIdle = fn => (window.requestIdleCallback ? requestIdleCallback(fn, { timeout: 300 }) : setTimeout(fn, 30));
 function pixels(v) {
   if (!v.data) { const c = document.createElement("canvas"); c.width = v.bmp.width; c.height = v.bmp.height; const x = c.getContext("2d", { willReadFrequently: true }); x.drawImage(v.bmp, 0, 0); v.data = x.getImageData(0, 0, c.width, c.height); }
   return v.data;
@@ -559,7 +576,10 @@ function bindStage(opts) {
     if (!panOnly && e.button === 0 && opts.onDown) { const g = opts.onDown(sx, sy, e); if (g) { gesture = g; return; } }
     gesture = { mode: "pan", last: [sx, sy], start: [sx, sy], moved: false, button: e.button };
   });
+  const pix = $("#pixInfo");
+  st.addEventListener("pointerleave", () => { if (pix) pix.hidden = true; });
   st.addEventListener("pointermove", e => {
+    if (pix) showPixel(pix, ...loc(e));
     if (pointers.has(e.pointerId)) pointers.set(e.pointerId, loc(e));
     if (!gesture) return; const [sx, sy] = loc(e);
     if (gesture.mode === "pinch") { if (pointers.size < 2) return; const [a, b] = [...pointers.values()], d = Math.hypot(a[0] - b[0], a[1] - b[1]), mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2];
@@ -580,7 +600,7 @@ function workShell(title, opts = {}) {
   document.body.classList.add("working");
   const main = $("#main"); main.replaceChildren();
   const bar = h("div", { class: "wbar" });
-  const stage = h("div", { class: "stage", id: "stage" }, h("canvas", { id: "cv" }), h("div", { class: "stage-msg", id: "stageMsg" }));
+  const stage = h("div", { class: "stage", id: "stage" }, h("canvas", { id: "cv" }), h("div", { class: "stage-msg", id: "stageMsg" }), h("div", { class: "pixinfo", id: "pixInfo", hidden: true }));
   const side = opts.side ? h("aside", { class: "side", id: "side" }) : null;
   const foot = h("div", { class: "wfoot", id: "wfoot" });
   main.append(h("section", { class: "work" }, bar, h("div", { class: "wmid" }, stage, side), foot));
@@ -636,7 +656,9 @@ function datasetCard(ds, ov) {
     !imgs.length ? h("div", { class: "small muted", text: S.me.is_admin ? "No images yet. Use Add images below." : "No images yet." }) : null,
     h("div", { class: "small muted", text: `${imgs.length} images · ${total} boxes to check · ${pct}% checked · you've answered ${mine}` }),
     h("div", { class: "progress" }, h("i", { style: `width:${pct}%` })),
-    total ? h("button", { class: "task main", type: "button", onclick: () => open(startQuickCheck) }, h("strong", { text: "Quick check" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Is this a bat? One box at a time." })) : null,
+    total ? h("button", { class: "task main", type: "button", onclick: () => open(startQuickCheck) }, h("strong", { text: "Quick check" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Is this a bat? One box at a time." }))
+      : imgs.length ? h("div", { class: "task", style: "cursor:default;opacity:.75" }, h("strong", { text: "Quick check · not open yet" }), h("span"),
+        h("span", { class: "muted", text: S.me.is_admin ? "Quick check asks people to confirm the main labels, and this dataset has none yet. Import labels, or once people have drawn images use Results → Combine everyone's work → Make these the main labels." : "Opens once this dataset has labels to check. Until then, use Find missed bats or Draw boxes." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(startFindMissed) }, h("strong", { text: "Find missed bats" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Tap bats that have no box." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(openDrawPicker) }, h("strong", { text: "Draw boxes" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Label an image, or correct someone's labels." })) : null);
   if (ds.guidelines) card.append(h("details", null, h("summary", { class: "small", text: "Guidelines" }), h("div", { class: "small", style: "white-space:pre-wrap;margin-top:6px", text: ds.guidelines })));
@@ -792,20 +814,28 @@ function areasOf(img) {
 }
 async function startFindMissed() {
   setLoadingPage("Loading…");
-  let checks;
-  try { checks = await fetchAll(() => sb.from("area_checks").select("id,image_id,area,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id")); }
+  let checks, layers;
+  try { [checks, layers] = await Promise.all([
+    fetchAll(() => sb.from("area_checks").select("id,image_id,area,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id")),
+    fetchAll(() => sb.from("layers").select("id,image_id,profile_id,boxes,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id")), loadPeople()]); }
   catch (error) { toast(errText(error)); return goHome(); }
+  // boxes people drew in Draw boxes count as "already marked" too
+  const drawn = new Map(); for (const l of layers) for (const b of l.boxes || []) if (isCheckable(b)) { if (!drawn.has(l.image_id)) drawn.set(l.image_id, []); drawn.get(l.image_id).push(b); }
   const cnt = new Map(), mine = new Map(), finds = new Map();
   for (const c of checks) { const k = c.image_id + "|" + c.area; cnt.set(k, (cnt.get(k) || 0) + 1);
     if (c.profile_id === S.me.id) mine.set(k, c.added || []);
     else { if (!finds.has(c.image_id)) finds.set(c.image_id, []); for (const b of c.added || []) finds.get(c.image_id).push(b); } }
-  const imgOrder = seededShuffle(S.images, S.me.id + "find"), imgPos = new Map(imgOrder.map((im, i) => [im.id, i]));
-  const queue = [];
-  for (const im of imgOrder) for (const a of areasOf(im)) { const k = im.id + "|" + a.i; if (!mine.has(k)) queue.push({ img: im, area: a, key: k, n: cnt.get(k) || 0 }); }
-  // boxes added in an area but not yet saved (tab closed) are kept in this browser; those areas come back first
+  // Image order: the images fewest people have looked at come first; ties keep the dataset order, rotated
+  // a little per person so two helpers starting together don't land on the same image.
+  const imgPos = new Map(S.images.map((im, i) => [im.id, i])), N = S.images.length;
+  const shift = [...String(S.me.id)].reduce((a, c) => (a * 31 + c.charCodeAt(0)) >>> 0, 7) % Math.max(1, N);
+  const lookers = im => { const n = areasOf(im).length; let s = 0; for (let a = 0; a < n; a++) s += cnt.get(im.id + "|" + a) || 0; return s / n; };
+  const imgOrder = S.images.slice().sort((a, b) => (lookers(a) - lookers(b)) || (((imgPos.get(a.id) - shift + N) % N) - ((imgPos.get(b.id) - shift + N) % N)));
+  const item = (im, a) => { const k = im.id + "|" + a.i; return { img: im, area: a, key: k, n: cnt.get(k) || 0 }; };
   const dk = it => "roost:area:" + S.me.id + ":" + it.key, hasDraft = it => !!(lsGet(dk(it), null) || []).length;
-  queue.sort((a, b) => (hasDraft(b) - hasDraft(a)) || ((a.n >= 2) - (b.n >= 2)));   // then areas fewer than 2 people have finished; image order kept
-  if (!queue.length) { toast("You've looked at every area of every image. Thank you!"); return goHome(); }
+  const autoQueue = () => { const q = []; for (const im of imgOrder) for (const a of areasOf(im)) { const it = item(im, a); if (!mine.has(it.key)) q.push(it); }
+    return q.sort((a, b) => hasDraft(b) - hasDraft(a)); };   // areas with unsaved boxes (tab closed) come back first
+  let queue = autoQueue();
   const defSize = batSize();
 
   const ui = workShell("Find missed bats");
@@ -815,7 +845,8 @@ async function startFindMissed() {
   const whole = h("button", { class: "btn sm", type: "button", title: "Whole image (W)" }, "Whole image");
   const help = h("button", { class: "btn sm ghost", type: "button" }, "?");
   const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
-  ui.bar.append(h("span", { class: "spacer" }), progTxt, panBtn, whole, cBtn, bBtn, pSel, help);
+  const pickBtn = h("button", { class: "btn sm", type: "button", title: "Go to any image, including ones you've done" }, "Images…");
+  ui.bar.append(h("span", { class: "spacer" }), progTxt, pickBtn, panBtn, whole, cBtn, bBtn, pSel, help);
 
   let curLabel = "BAT";
   const labBat = h("button", { type: "button", "aria-pressed": "true" }, "Bat  [B]");
@@ -830,7 +861,7 @@ async function startFindMissed() {
     h("div", { class: "qtext", text: "Look over the bright area. Tap a bat that has no box, or drag to draw one." }),
     h("div", { class: "row", style: "justify-content:center" }, h("span", { class: "small", text: "New boxes are:" }), labSeg, removeBtn, undoBtn),
     h("div", { class: "row", style: "justify-content:center" }, prevBtn, count, nextBtn),
-    h("div", { class: "hint", text: "Coloured boxes are already marked; dashed blue ones were added by other helpers. Click a box you added to select it, then drag it or its corners. Right-drag, Space-drag or two fingers move the image. Enter = next area." }));
+    h("div", { class: "hint", text: "Already marked: solid = main labels, dashed purple = drawn in Draw boxes, dashed blue = other helpers' taps. Click a box you added to select it, then drag it or its corners. Right-drag, Space-drag or two fingers move the image. Enter = next area. \"Images…\" goes to any image, also ones you've done." }));
 
   let qi = 0, added = [], sel = -1, undoS = [], draft = null, history = [], saving = false, doneN = 0;
   W = { pic: null, panTool: false,
@@ -840,6 +871,7 @@ async function startFindMissed() {
       x.save(); x.fillStyle = "rgba(0,0,0,.55)"; x.beginPath(); x.rect(0, 0, cw, ch); x.rect(ax, ay, aw, ah); x.fill("evenodd"); x.restore();
       x.save(); x.strokeStyle = "rgba(255,255,255,.6)"; x.setLineDash([6, 4]); x.strokeRect(ax, ay, aw, ah); x.restore();
       for (const b of refBoxes(it.img)) if (isCheckable(b)) strokeBox(x, b, labelOf(b.label).color, { width: 1.5, alpha: .85 });
+      for (const b of drawn.get(it.img.id) || []) strokeBox(x, b, "#C9A0FF", { width: 1.5, dash: [5, 3] });
       for (const b of finds.get(it.img.id) || []) strokeBox(x, b, "#9EC5FF", { width: 1.5, dash: [3, 3] });
       added.forEach((b, i) => { strokeBox(x, b, labelOf(b.label).color, { width: i === sel ? 3 : 2.5, halo: true });
         if (i === sel) for (const [hx, hy] of handles(b)) { const sx = hx * V.scale + V.ox, sy = hy * V.scale + V.oy; x.fillStyle = "#fff"; x.fillRect(sx - 4, sy - 4, 8, 8); } });
@@ -909,7 +941,10 @@ async function startFindMissed() {
   });
   async function show() {
     const it = queue[qi]; sel = -1; undoS = []; draft = null;
-    if (!it) { W.pic = null; requestDraw(); ui.foot.replaceChildren(h("div", { class: "qtext", text: `All areas done (${doneN} this session). Thank you!` }), h("div", { class: "row", style: "justify-content:center" }, h("button", { class: "btn primary", type: "button", onclick: () => exitWork() }, "Back to datasets"))); return; }
+    if (!it) { W.pic = null; W.picId = null; requestDraw(); nextBtn.disabled = true; prevBtn.disabled = !history.length;
+      setMsg("You've looked at every area of every image. Thank you! Use \"Images…\" to go back to any image, or ← Back to return to the datasets.");
+      progTxt.textContent = `${doneN} areas done this session`; return; }
+    nextBtn.disabled = false; setMsg("");
     const draftArea = lsGet(dk(it), null);
     added = JSON.parse(JSON.stringify(mine.get(it.key) || (draftArea && draftArea.length ? draftArea : null) || []));
     if (!mine.has(it.key) && added.length) toast("Restored boxes you added here last time");
@@ -936,8 +971,31 @@ async function startFindMissed() {
     qi = history.pop(); show();
   }
   W.beforeExit = async () => { if (added.length && queue[qi]) await saveCurrent(); };
+  // go to any image (also ones you've finished): its areas first, then carry on with the rest
+  async function jumpTo(im) {
+    const it = queue[qi]; if (it && (added.length || mine.has(it.key))) await saveCurrent();
+    queue = areasOf(im).map(a => item(im, a)).concat(autoQueue().filter(x => x.img.id !== im.id));
+    qi = 0; history = []; closeModal(); show();
+  }
+  function openPicker() {
+    const rows = S.images.map((im, i) => {
+      const areas = areasOf(im), n = areas.length, mineN = areas.filter(a => mine.has(im.id + "|" + a.i)).length;
+      const people = new Set(checks.filter(c => c.image_id === im.id && c.profile_id !== S.me.id).map(c => c.profile_id)).size;
+      const myBoxes = areas.reduce((t, a) => t + (mine.get(im.id + "|" + a.i) || []).length, 0), cur = queue[qi] && queue[qi].img.id === im.id;
+      return h("tr", { style: cur ? "background:var(--accent-soft)" : null }, h("td", { class: "num", text: i + 1 }), h("td", { text: im.filename }),
+        h("td", null, mineN === n ? h("span", { class: "chip ok", text: "done" }) : mineN ? h("span", { class: "chip warn", text: `${mineN}/${n} areas` }) : h("span", { class: "muted", text: "not started" })),
+        h("td", { class: "num", text: myBoxes }), h("td", { class: "num", text: people }), h("td", { class: "num", text: (drawn.get(im.id) || []).length }),
+        h("td", null, h("button", { class: "btn sm " + (mineN === n ? "" : "primary"), type: "button", onclick: () => jumpTo(im) }, mineN === n ? "Review" : mineN ? "Continue" : "Start")));
+    });
+    openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Images" }),
+      h("div", { class: "small muted", text: "Go to any image: its areas open in order, with the boxes you added restored, so you can check or change them. After that you carry on where the work is needed most." }),
+      h("div", { class: "table-wrap", style: "max-height:60vh;overflow:auto" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["#", "Image", "You", "Your boxes", "Other people", "Drawn boxes", ""].map(t => h("th", { text: t })))), h("tbody", null, ...rows))),
+      h("div", { class: "row" }, h("button", { class: "btn", type: "button", onclick: closeModal }, "Close"))));
+  }
+  pickBtn.onclick = openPicker;
   if (!lsGet("roost:seenFindHelp2", false)) { findHelp(); lsSet("roost:seenFindHelp2", true); }
   show();
+  if (!queue.length) openPicker();
 }
 function findHelp() {
   openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Find missed bats" }),
@@ -945,7 +1003,7 @@ function findHelp() {
     h("div", { class: "keys" }, ...[["Tap / click", "on the bat: a box is fitted to the warm spot automatically"], ["Drag", "to draw a box yourself, any size"],
       ["Click your box", "to select it; then drag it, drag its corners, or press Remove box"], ["B / A", "make new (or the selected) box Bat / Not sure"],
       ["Ctrl+Z", "undo"], ["Enter", "next area"], ["Right-drag, Space-drag, two fingers", "move the image; wheel or pinch to zoom"]].flatMap(([a, b]) => [h("span", { class: "kbd", text: a }), h("span", { text: b })])),
-    h("p", { style: "margin:0", text: "When you've looked over the area, press Next area. If there's nothing to add, that's a useful answer too." }),
+    h("p", { style: "margin:0", text: "When you've looked over the area, press Next area. If there's nothing to add, that's a useful answer too. You get the images fewest people have looked at first. \"Images…\" (top bar) lets you go to any image, including ones you've already done, to check or change your boxes." }),
     S.ds && S.ds.guidelines ? h("div", { class: "banner info", style: "white-space:pre-wrap", text: S.ds.guidelines }) : null,
     h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: closeModal }, "Start"))));
 }
