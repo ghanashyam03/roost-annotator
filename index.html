@@ -36,6 +36,7 @@ h1, h2, h3 { margin: 0; line-height: 1.2; text-wrap: balance; }
 .btn[aria-pressed="true"] { background: var(--accent-soft); border-color: var(--accent); }
 .kbd { font-family: var(--font-mono); font-size: 11px; border: 1px solid currentColor; border-radius: 4px; padding: 0 4px; opacity: .7; }
 .chip { display: inline-flex; gap: 4px; align-items: center; font-size: 12px; font-weight: 600; border-radius: 999px; padding: 1px 9px; border: 1px solid var(--line); white-space: nowrap; }
+.linkish { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; font: inherit; }
 .chip.ok { color: var(--ok); border-color: currentColor; } .chip.warn { color: var(--warn); border-color: currentColor; } .chip.bad { color: var(--bad); border-color: currentColor; } .chip.acc { color: var(--accent); border-color: currentColor; }
 input[type=text], input[type=password], input[type=number], select, textarea { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 9px 10px; width: 100%; min-width: 0; }
 textarea { resize: vertical; min-height: 70px; }
@@ -392,6 +393,23 @@ async function loadPeople() {
   S.people = new Map((data || []).map(p => [p.id, p]));
 }
 const personName = id => (S.people.get(id) || {}).name || "Someone";
+// where a drawn version started: blank, the main labels, a model's suggestions ("model:<key>") or someone's version
+const startedFrom = b => b === "blank" ? "blank" : b === "reference" ? "main labels" : String(b || "").startsWith("model:") ? "model suggestions" : personName(b);
+
+// ------------------------------------------------------------------ model suggestions
+// Models run on the admin's computer (model_helper/roost_model_helper.py) and store their boxes in `predictions`,
+// separate from everyone's labels: never main labels, never anyone's work. People can start from them in Draw boxes.
+const IMAGE_TYPES = [["thermal", "Thermal"], ["rgb", "RGB (normal colour photos)"], ["other", "Other"]];
+const typeName = t => (IMAGE_TYPES.find(x => x[0] === t) || [t, t])[1].split(" (")[0];
+const typeLower = t => t === "rgb" ? "RGB" : typeName(t).toLowerCase();
+async function loadModels() { const { data } = await sb.from("ml_models").select("*").order("created_at"); S.models = data || []; }
+const modelFor = (ds = S.ds) => (S.models || []).find(m => m.active && m.image_type === (ds && ds.image_type)) || null;
+const helperOnline = m => !!(m && m.helper_seen_at && Date.now() - new Date(m.helper_seen_at) < 90 * 1000);
+async function modelSuggestion(im) {
+  const m = modelFor(); if (!m) return null;
+  const { data } = await sb.from("predictions").select("boxes,status,created_at").eq("image_id", im.id).eq("model_id", m.id).maybeSingle();
+  return data && data.status === "done" ? Object.assign({ model: m }, data) : null;
+}
 function refBoxes(img) { return (img.reference && img.reference.boxes) || []; }
 function batSize() {
   const s = []; for (const im of S.images) for (const b of refBoxes(im)) if (labelOf(b.label).role === "positive") s.push(Math.max(b.x2 - b.x1, b.y2 - b.y1));
@@ -626,7 +644,9 @@ async function goHome() {
     h("p", { text: "Pick a dataset and a task. Everything you do is saved as your own answers; nobody's labels get overwritten." })));
   const holder = h("div", { class: "cards" }, h("div", { class: "muted", text: "Loading datasets…" })); page.append(holder);
   let ov = new Map();
-  try { const [, , o] = await Promise.all([loadDatasets(), loadPeople(), sb.rpc("dataset_overview")]); if (o.error) throw o.error; ov = new Map((o.data || []).map(r => [r.dataset_id, r])); }
+  let pov = new Map();
+  try { const [, , o, , po] = await Promise.all([loadDatasets(), loadPeople(), sb.rpc("dataset_overview"), loadModels(), S.me.is_admin ? sb.rpc("prediction_overview") : null]); if (o.error) throw o.error; ov = new Map((o.data || []).map(r => [r.dataset_id, r]));
+    if (po && !po.error) pov = new Map((po.data || []).map(r => [r.dataset_id, r])); }
   catch (e) { holder.replaceChildren(h("div", { class: "err", text: "Couldn't load datasets: " + errText(e) })); return; }
   if (S.me.is_admin) {
     const stale = S.datasets.filter(d => d.auto_labels && ov.get(d.id) && ov.get(d.id).last_work && (!d.auto_labels_at || new Date(ov.get(d.id).last_work) > new Date(d.auto_labels_at)));
@@ -640,12 +660,14 @@ async function goHome() {
   holder.replaceChildren();
   if (!S.datasets.length) holder.append(h("div", { class: "panel" }, h("strong", { text: "No datasets yet." }),
     h("span", { class: "muted", text: S.me.is_admin ? "Create one with the button below." : "The admin hasn't added any images yet. Check back later." })));
-  for (const ds of S.datasets) holder.append(datasetCard(ds, ov.get(ds.id) || { images: 0, to_check: 0, checked: 0, mine: 0 }));
+  for (const ds of S.datasets) holder.append(datasetCard(ds, ov.get(ds.id) || { images: 0, to_check: 0, checked: 0, mine: 0 }, pov.get(ds.id)));
+  if (S.me.is_admin && [...pov.values()].some(r => r.done + r.failed < r.images)) setTimeout(() => { if (!W && $("#main .cards") === holder && !$("#modal:not([hidden])")) goHome(); }, 20000);   // refresh while suggestions arrive
   if (S.datasets.length === 1) fetchImages(S.datasets[0]).catch(() => {});   // get the image list ready before a task is opened
   if (S.me.is_admin) page.append(h("div", { class: "panel" }, h("strong", { text: "Admin" }),
     h("div", { class: "row" },
       h("button", { class: "btn primary", type: "button", onclick: () => datasetModal(null) }, "New dataset"),
-      h("button", { class: "btn", type: "button", onclick: () => openPeople() }, "People & codes")),
+      h("button", { class: "btn", type: "button", onclick: () => openPeople() }, "People & codes"),
+      h("button", { class: "btn", type: "button", onclick: () => openModels() }, "Models")),
     h("div", { class: "small muted", text: "Each dataset card has its own admin buttons: Results, Manage images, Add images, Import labels and Settings (rename, hide from helpers, answers per box, delete)." })));
   page.append(h("div", { class: "panel small" }, h("strong", { text: "What the tasks mean" }),
     h("div", null, h("b", { text: "Quick check: " }), "you are shown one box at a time on the real image and answer Bat / Not a bat / Not sure. About 2 seconds each."),
@@ -653,7 +675,7 @@ async function goHome() {
     h("div", null, h("b", { text: "Draw boxes: " }), "the full editor. Label an image yourself, or start from someone's labels and correct them. Your copy is saved separately.")));
   if (!S.me.is_admin) page.append(h("div", { class: "row small" }, h("button", { class: "btn sm ghost", type: "button", onclick: adminCodeModal }, "Project admin? Unlock admin tools")));
 }
-function datasetCard(ds, ov) {
+function datasetCard(ds, ov, pv) {
   if (!S.me) return h("div");
   const imgs = { length: ov.images }, total = ov.to_check, done = ov.checked, mine = ov.mine;
   const pct = total ? Math.round(100 * done / total) : 0;
@@ -671,6 +693,7 @@ function datasetCard(ds, ov) {
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(startFindMissed) }, h("strong", { text: "Find missed bats" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Tap bats that have no box." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(openDrawPicker) }, h("strong", { text: "Draw boxes" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Label an image, or correct someone's labels." })) : null);
   if (ds.guidelines) card.append(h("details", null, h("summary", { class: "small", text: "Guidelines" }), h("div", { class: "small", style: "white-space:pre-wrap;margin-top:6px", text: ds.guidelines })));
+  if (S.me.is_admin) card.append(modelLine(ds, ov, pv));
   if (S.me.is_admin) card.append(h("div", { class: "small muted", text: ds.auto_labels ? `Main labels: built automatically from everyone's work${ds.auto_labels_at ? " · updated " + new Date(ds.auto_labels_at).toLocaleString() : ""}` : "Main labels: managed by you (imported / your decisions)" }));
   if (S.me.is_admin) card.append(h("div", { class: "row" },
     h("button", { class: "btn sm", type: "button", onclick: () => open(openResults) }, "Results"),
@@ -680,6 +703,55 @@ function datasetCard(ds, ov) {
     h("button", { class: "btn sm", type: "button", onclick: () => open(importModal) }, "Import labels"),
     h("button", { class: "btn sm", type: "button", onclick: () => datasetModal(ds) }, "Settings")));
   return card;
+}
+// admin: one line per dataset card saying where the model's suggestions are
+function modelLine(ds, ov, pv) {
+  const m = modelFor(ds), t = typeName(ds.image_type || "other");
+  if (!m) return h("div", { class: "small muted", text: `Image type: ${t} · no model for ${typeLower(ds.image_type || "other")} images yet` });
+  if (!ds.auto_predict) return h("div", { class: "small muted", text: `Image type: ${t} · model suggestions switched off (Settings)` });
+  if (!ov.images) return h("div", { class: "small muted", text: `Image type: ${t} · ${m.name} will suggest boxes for new images` });
+  const done = pv ? pv.done : 0, failed = pv ? pv.failed : 0, left = ov.images - done - failed, on = helperOnline(m);
+  if (!left) return h("div", { class: "small muted" }, `Image type: ${t} · `, h("span", { class: "chip ok", text: `🤖 suggestions ready on ${done}/${ov.images}` }), failed ? h("span", { class: "chip bad", style: "margin-left:6px", text: `${failed} failed` }) : null);
+  return h("div", { class: "small" }, `Image type: ${t} · `, h("span", { class: "chip warn", text: `🤖 ${done}/${ov.images} suggested · ${left} waiting` }), " ",
+    on ? h("span", { class: "muted", text: "the model helper is working on them" }) : h("span", { class: "muted" }, "start the model helper on your laptop (", h("button", { class: "linkish", type: "button", onclick: () => openModels() }, "how"), ")"));
+}
+async function openModels() {
+  setLoadingPage("Loading models…");
+  const [, po] = await Promise.all([loadModels(), sb.rpc("prediction_overview"), S.datasets ? null : loadDatasets()]);
+  const pov = new Map(((po && po.data) || []).map(r => [r.dataset_id, r]));
+  const main = $("#main"); main.replaceChildren(); document.body.classList.remove("working");
+  const page = h("div", { class: "page" }); main.append(page);
+  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Models" })));
+  page.append(h("div", { class: "panel small" }, h("strong", { text: "How it works" }),
+    h("div", { text: "Each dataset has an image type (Thermal, RGB or Other, in its Settings). When images are added, the model for that type draws its suggested boxes. Everyone can then pick \"Fix the model's suggestions\" in Draw boxes and correct them; what they save is their own work. Suggestions are kept apart: they are never the main labels and never count as anyone's answers." }),
+    h("div", { text: "The models run on your laptop's GPU through the model helper. Keep it open while you upload: double-click" }),
+    h("div", { class: "mono", text: "code\\collab_web\\model_helper\\start_model_helper.bat" }),
+    h("div", { text: "The first time it asks for your username and PIN. Images added while it was closed are picked up the next time it starts. To add a model of your own (for example for RGB), put a folder in model_helper\\models\\ with model.json and predict.py; the README there explains the two files." })));
+  if (!S.models.length) page.append(h("div", { class: "panel" }, h("strong", { text: "No models yet." }), h("span", { class: "muted", text: "They appear here the first time the model helper starts." })));
+  for (const m of S.models) {
+    const on = helperOnline(m), act = h("input", { type: "checkbox", id: "mAct" + m.id }); act.checked = m.active;
+    act.onchange = async () => { const { error } = await sb.from("ml_models").update({ active: act.checked }).eq("id", m.id); if (error) { toast(errText(error)); act.checked = !act.checked; } else toast(act.checked ? "Model switched on" : "Model switched off: its suggestions are hidden"); };
+    const rows = S.datasets.filter(d => d.image_type === m.image_type).map(d => { const r = pov.get(d.id) || { images: 0, done: 0, failed: 0 };
+      return h("tr", null, h("td", { text: d.name }), h("td", { class: "num", text: r.images }), h("td", { class: "num", text: r.done }), h("td", { class: "num", text: r.failed || "" }),
+        h("td", { class: "num", text: d.auto_predict ? Math.max(0, r.images - r.done - r.failed) : "off" }),
+        h("td", null, r.failed ? h("button", { class: "btn sm", type: "button", onclick: () => redoSuggestions(d, m, true) }, "Retry failed") : null,
+          r.done ? h("button", { class: "btn sm", type: "button", onclick: () => redoSuggestions(d, m, false) }, "Redo all") : null)); });
+    page.append(h("div", { class: "panel" },
+      h("div", { class: "row" }, h("strong", { text: "🤖 " + m.name }), h("span", { class: "chip", text: typeName(m.image_type) }),
+        h("span", { class: "chip " + (on ? "ok" : "warn"), text: on ? "helper running" : m.helper_seen_at ? "helper last seen " + new Date(m.helper_seen_at).toLocaleString() : "helper never started" })),
+      m.description ? h("div", { class: "small muted", text: m.description }) : null,
+      h("div", { class: "small", text: `Boxes it scores ${m.bat_from} or more are suggested as Bat${m.unsure_from != null && m.unsure_from < m.bat_from ? `; ${m.unsure_from}–${m.bat_from} as Not sure` : ""}.` }),
+      h("label", { class: "row small", for: "mAct" + m.id }, act, "Use this model (show its suggestions and suggest for new images)"),
+      rows.length ? h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Dataset", "Images", "Suggested", "Failed", "Waiting", ""].map(t => h("th", { text: t })))), h("tbody", null, ...rows)))
+        : h("div", { class: "small muted", text: `No ${typeLower(m.image_type)} datasets yet.` })));
+  }
+}
+async function redoSuggestions(ds, m, failedOnly) {
+  if (!(await confirmModal({ title: failedOnly ? "Try the failed images again?" : `Redo all suggestions for "${ds.name}"?`, confirmLabel: failedOnly ? "Retry" : "Redo",
+    body: failedOnly ? "The model helper will try them again the next time it checks." : "The model's current suggestions for this dataset are removed and made again by the model helper. Nobody's own work changes." }))) return;
+  const ids = (await fetchAll(() => sb.from("images").select("id").eq("dataset_id", ds.id).order("id"))).map(r => r.id);
+  for (let k = 0; k < ids.length; k += 200) { let q = sb.from("predictions").delete().eq("model_id", m.id).in("image_id", ids.slice(k, k + 200)); if (failedOnly) q = q.eq("status", "failed"); const { error } = await q; if (error) { toast(errText(error)); break; } }
+  toast(helperOnline(m) ? "Queued: the model helper is on it" : "Queued: start the model helper to make them"); openModels();
 }
 function adminCodeModal() {
   const code = h("input", { type: "password", id: "admCode", autocomplete: "off" }); const err = h("div", { class: "err" });
@@ -1088,9 +1160,11 @@ async function openDrawPicker() {
 }
 async function startChooser(im, others, opts = {}) {
   const refN = refBoxes(im).filter(isCheckable).length;
+  const sugP = modelSuggestion(im).catch(() => null);
   if (!others.length || others[0].status === undefined) {   // fetch who has already drawn it (with status)
     const { data } = await sb.from("layers").select("id,profile_id,status,updated_at").eq("image_id", im.id).neq("profile_id", S.me.id); others = data || [];
   }
+  const sug = await sugP, sugBat = sug ? sug.boxes.filter(b => b.label === "BAT").length : 0, sugUns = sug ? sug.boxes.length - sugBat : 0;
   const opt = (title, sub, fn) => h("button", { class: "task", type: "button", onclick: () => { closeModal(); fn(); } }, h("strong", { text: title }), h("span", { text: "›" }), h("span", { class: "muted", text: sub }));
   const busy = others.filter(l => l.status !== "COMPLETE" && Date.now() - new Date(l.updated_at) < WORKING_NOW_MS);
   let note = null;
@@ -1103,6 +1177,7 @@ async function startChooser(im, others, opts = {}) {
   }
   openModal(h("div", { style: "display:grid;gap:10px" }, h("h2", { text: im.filename }), note,
     h("div", { class: "small muted", text: "How do you want to start? Your version is saved separately; nobody else's labels change." }),
+    sug ? opt("Fix the model's suggestions", `${sugBat} bat${sugBat === 1 ? "" : "s"}${sugUns ? ` and ${sugUns} not-sure box${sugUns === 1 ? "" : "es"}` : ""} already drawn by the model. Delete the wrong ones, fix sizes, add any it missed.`, () => startEditor(im, { from: "model", sug }, opts)) : null,
     opt("Start blank", "Label it yourself without seeing anyone's boxes.", () => startEditor(im, { from: "blank" }, opts)),
     refN ? opt("Correct the main labels", `${refN} bat/unsure boxes to check and fix.`, () => startEditor(im, { from: "reference" }, opts)) : null,
     ...others.map(l => opt(`Correct ${personName(l.profile_id)}'s labels`, "Start from their version.", () => startEditor(im, { from: l.profile_id, layerId: l.id }, opts))),
@@ -1124,6 +1199,7 @@ async function openNeighbour(im, delta, opts) {
   if (mine) return startEditor(t, null, opts);
   const mode = S.drawStart || "blank";
   if (mode === "blank") return startEditor(t, { from: "blank" }, opts);
+  if (mode === "model") { const sg = await modelSuggestion(t).catch(() => null); if (sg) return startEditor(t, { from: "model", sug: sg }, opts); }
   if (mode === "reference" && refBoxes(t).some(isCheckable)) return startEditor(t, { from: "reference" }, opts);
   const theirs = others.find(l => l.profile_id === mode);
   if (theirs) return startEditor(t, { from: mode, layerId: theirs.id }, opts);
@@ -1137,6 +1213,7 @@ async function startEditor(im, start, opts = {}) {
   let boxes = [], basedOn = "blank";
   if (layer) { boxes = layer.boxes || []; basedOn = layer.based_on; }
   else if (start && start.from === "reference") { boxes = refBoxes(im).filter(isCheckable).map(b => ({ id: b.id, src: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })); basedOn = "reference"; }
+  else if (start && start.from === "model") { const sg = start.sug || await modelSuggestion(im).catch(() => null); boxes = ((sg && sg.boxes) || []).map(b => ({ id: b.id, src: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })); basedOn = "model:" + (sg ? sg.model.key : "unknown"); }
   else if (start && start.layerId) { const { data } = await sb.from("layers").select("boxes").eq("id", start.layerId).maybeSingle(); boxes = ((data && data.boxes) || []).map(b => Object.assign({}, b, { src: b.id })); basedOn = start.from; }
   // work that couldn't be saved last time (no connection) is kept in this browser; bring it back
   const draftSaved = lsGet("roost:draft:" + S.me.id + ":" + im.id, null);
@@ -1164,7 +1241,7 @@ async function startEditor(im, start, opts = {}) {
   const note = h("textarea", { rows: 2, placeholder: "Note about this image (optional)" }); note.value = (layer && layer.note) || "";
   const finishBtn = h("button", { class: "btn", type: "button" }, "Mark done");
   const doneNext = h("button", { class: "btn primary", type: "button", disabled: pos >= S.images.length - 1, title: "Mark this image done and open the next one" }, "Done · next image ›");
-  side.append(h("div", { class: "banner info small", text: opts.exitTo === openManageImages ? "Admin: you're editing a copy of the main labels. Press \"Admin: make this the main labels\" to apply it." : basedOn === "blank" ? "Your own labels, starting blank." : basedOn === "reference" ? "Your corrected copy of the main labels. The originals don't change." : `Your corrected copy of ${personName(basedOn)}'s labels. Theirs don't change.` }),
+  side.append(h("div", { class: "banner info small", text: opts.exitTo === openManageImages ? "Admin: you're editing a copy of the main labels. Press \"Admin: make this the main labels\" to apply it." : basedOn === "blank" ? "Your own labels, starting blank." : basedOn === "reference" ? "Your corrected copy of the main labels. The originals don't change." : String(basedOn).startsWith("model:") ? "You're fixing the model's suggestions: Bat boxes are the ones it is sure about, Not sure boxes are worth a closer look. Delete wrong boxes (D), adjust sizes, draw any bat it missed. This becomes your own version; the model's boxes stay as they were." : `Your corrected copy of ${personName(basedOn)}'s labels. Theirs don't change.` }),
     h("div", { class: "eyebrow", text: "Class to draw" }), labelBox,
     h("div", { class: "row" }, h("div", { class: "eyebrow", text: "Boxes" }), h("span", { class: "spacer" }), counts), list,
     h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => undo() }, "Undo"), h("button", { class: "btn sm", type: "button", onclick: () => redo() }, "Redo"), h("button", { class: "btn sm danger", type: "button", onclick: () => del() }, "Delete")),
@@ -1515,6 +1592,7 @@ function renderDownloads(page) {
       mk("Drawn boxes (desktop JSON)", async () => { const act = await loadActivity(); const b = drawnBundle(act, who.value); if (!b.layers.length) return toast("No drawn boxes for that choice"); download(fname("drawn_boxes") + ".json", JSON.stringify(b, null, 1), "application/json"); }),
       mk("Quick check answers (CSV)", async () => { const act = await loadActivity(); const rows = answerRows(act, who.value); if (!rows.length) return toast("No answers for that choice"); download(fname("quick_answers") + ".csv", toCsv(rows, Object.keys(rows[0])), "text/csv"); }),
       mk("Missed-bat areas & taps (CSV)", async () => { const act = await loadActivity(); const rows = areaRows(act, who.value); if (!rows.length) return toast("Nothing for that choice"); download(fname("missed_bats") + ".csv", toCsv(rows, Object.keys(rows[0])), "text/csv"); }),
+      modelFor() ? mk("Model suggestions (CSV)", async () => { const m = modelFor(); const ps = await fetchAll(() => sb.from("predictions").select("image_id,boxes,status,images!inner(dataset_id)").eq("model_id", m.id).eq("images.dataset_id", S.ds.id).order("id")); const rows = modelRows(ps, m); if (!rows.length) return toast("No model suggestions yet"); download(`${S.ds.name.replace(/[^A-Za-z0-9]+/g, "-")}_model_suggestions_${stamp()}.csv`, toCsv(rows, CSV_FIELDS.concat(["score", "model"])), "text/csv"); }) : null,
       mk("Everything, raw (JSON)", async () => { const act = await loadActivity(); download(fname("raw_backup") + ".json", JSON.stringify(rawBackup(act, who.value), null, 1), "application/json"); })),
     h("div", { class: "small muted", text: "Drawn boxes use your desktop tool's columns plus person, status, where they started from and their note. The desktop JSON bundle unpacks with code/collab_annotator/unpack_export.py into one folder per person. \"Everything, raw\" is a full backup of the main labels and all work for this dataset." })));
 }
@@ -1523,7 +1601,15 @@ function drawnRows(act, pid) {
   for (const l of act.layers) { if (pid && l.profile_id !== pid) continue; const im = S.imgById.get(l.image_id); if (!im) continue; const imageId = im.image_key || stem(im.filename);
     (l.boxes || []).forEach((b, k) => rows.push({ image_id: imageId, filename: im.filename, annotation_id: `${imageId}_${personName(l.profile_id)}_${String(k + 1).padStart(3, "0")}`, bat_id: "", label: b.label, class_label: b.label, visibility: b.label,
       x_center: (b.x1 + b.x2) / 2, y_center: (b.y1 + b.y2) / 2, bbox_x1: b.x1, bbox_y1: b.y1, bbox_x2: b.x2, bbox_y2: b.y2, bbox_width: b.x2 - b.x1, bbox_height: b.y2 - b.y1, image_width: im.width, image_height: im.height,
-      confidence: "HIGH", notes: "drawn", person: personName(l.profile_id), status: l.status, started_from: l.based_on === "blank" ? "blank" : l.based_on === "reference" ? "main labels" : personName(l.based_on), note: l.note || "" })); }
+      confidence: "HIGH", notes: "drawn", person: personName(l.profile_id), status: l.status, started_from: startedFrom(l.based_on), note: l.note || "" })); }
+  return rows;
+}
+function modelRows(ps, m) {
+  const rows = [];
+  for (const p of ps) { if (p.status !== "done") continue; const im = S.imgById.get(p.image_id); if (!im) continue; const imageId = im.image_key || stem(im.filename);
+    (p.boxes || []).forEach((b, k) => rows.push({ image_id: imageId, filename: im.filename, annotation_id: `${imageId}_model_${String(k + 1).padStart(3, "0")}`, bat_id: "", label: b.label, class_label: b.label, visibility: b.label,
+      x_center: (b.x1 + b.x2) / 2, y_center: (b.y1 + b.y2) / 2, bbox_x1: b.x1, bbox_y1: b.y1, bbox_x2: b.x2, bbox_y2: b.y2, bbox_width: b.x2 - b.x1, bbox_height: b.y2 - b.y1, image_width: im.width, image_height: im.height,
+      confidence: b.label === "BAT" ? "HIGH" : "LOW", notes: "model_suggestion", score: b.score, model: m.key })); }
   return rows;
 }
 function drawnBundle(act, pid) {
@@ -1657,7 +1743,7 @@ function personDetail(p, st) {
   const rows = S.images.filter(im => p.perImg.has(im.id)).map(im => { const x = p.perImg.get(im.id);
     return h("tr", null, h("td", { text: im.filename }), h("td", { class: "num", text: x.votes }), h("td", { class: "num", text: x.cmp ? Math.round(100 * x.agree / x.cmp) + "%" : "—" }),
       h("td", { class: "num", text: x.areas }), h("td", { class: "num", text: x.finds }),
-      h("td", { text: x.drawn ? `${(x.drawn.boxes || []).length} boxes · ${x.drawn.status === "COMPLETE" ? "done" : "in progress"} · from ${x.drawn.based_on === "blank" ? "blank" : x.drawn.based_on === "reference" ? "main labels" : personName(x.drawn.based_on)}` : "—" })); });
+      h("td", { text: x.drawn ? `${(x.drawn.boxes || []).length} boxes · ${x.drawn.status === "COMPLETE" ? "done" : "in progress"} · from ${startedFrom(x.drawn.based_on)}` : "—" })); });
   openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: personName(p.id) + " · " + S.ds.name }),
     h("div", { class: "small", text: `${p.votes} quick answers (${p.bat} bat, ${p.not_bat} not a bat, ${p.unsure} not sure, ${p.off} box off) · ${p.agreeRefPct ?? "—"}% match the main labels · ${p.agreePeerPct ?? "—"}% match other helpers · median ${p.secPerAnswer == null ? "—" : p.secPerAnswer.toFixed(1) + " s"} per answer · ${p.areas} areas, ${p.finds} bats added · ${p.drawn} images drawn (${p.drawnDone} done). First active ${p.first ? p.first.toLocaleString() : "—"}, last ${p.last ? p.last.toLocaleString() : "—"}.` }),
     rows.length ? h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Image", "Answers", "% = main", "Areas", "Bats added", "Drawn version"].map(t => h("th", { text: t })))), h("tbody", null, ...rows))) : h("div", { class: "muted", text: "No work on this dataset." }),
@@ -1771,12 +1857,20 @@ function datasetModal(ds) {
   const votes = h("select", { id: "dsVotes" }, ...[1, 2, 3, 4, 5].map(n => h("option", { value: n, text: n === 1 ? "1 person" : `${n} people` }))); votes.value = String(ds.votes_needed || 2);
   const hidden = h("input", { type: "checkbox", id: "dsHidden" }); hidden.checked = !!ds.hidden;
   const auto = h("input", { type: "checkbox", id: "dsAuto" }); auto.checked = isNew ? true : ds.auto_labels !== false;
+  const itype = h("select", { id: "dsType" }, ...IMAGE_TYPES.map(([v, t]) => h("option", { value: v, text: t }))); itype.value = ds.image_type || "thermal";
+  const pred = h("input", { type: "checkbox", id: "dsPred" }); pred.checked = isNew ? true : ds.auto_predict !== false;
+  const predNote = h("div", { class: "small muted" });
+  const syncPred = () => { const m = modelFor({ image_type: itype.value }); pred.disabled = !m;
+    predNote.textContent = m ? `${m.name} draws suggested boxes on every image as it is added (the model helper runs it on your laptop). People can then fix them in Draw boxes. Suggestions never become main labels on their own.` : `There is no model for ${typeLower(itype.value)} images yet, so nothing is suggested. Add one in the model helper's models folder (see Models).`; };
+  itype.onchange = syncPred; syncPred();
   const owner = h("select", { id: "dsOwner" }, h("option", { value: "", text: "Nobody in particular" }), ...[...S.people.values()].sort((a, b) => a.name.localeCompare(b.name)).map(p => h("option", { value: p.id, text: p.name })));
   owner.value = ds.labels_by || (isNew ? S.me.id : "");
   const err = h("div", { class: "err" }); const go = h("button", { class: "btn primary", type: "submit" }, isNew ? "Create dataset" : "Save changes");
   const form = h("form", { style: "display:grid;gap:12px" }, h("h2", { text: isNew ? "New dataset" : "Dataset settings" }),
     h("label", { class: "field" }, h("span", { text: "Name" }), name), h("label", { class: "field" }, h("span", { text: "Description" }), desc),
     h("label", { class: "field" }, h("span", { text: "Guidelines shown to helpers" }), guide),
+    h("label", { class: "field" }, h("span", { text: "Image type" }), itype),
+    h("label", { class: "row", for: "dsPred" }, pred, h("span", null, h("strong", { text: "Get model suggestions" }), predNote)),
     h("label", { class: "field" }, h("span", { text: "How many people should check each box in Quick check" }), votes),
     h("label", { class: "field" }, h("span", { text: "Whose labels are the main labels" }), owner, h("span", { class: "small muted", style: "font-weight:400", text: "Shown as the author in Results, and their vote in Combine everyone's work." })),
     h("label", { class: "row", for: "dsAuto" }, auto, h("span", null, h("strong", { text: "Build the main labels automatically from everyone's work" }), h("div", { class: "small muted", text: "Everyone's drawn boxes, taps and Quick check answers are combined into the main labels, updated whenever an admin opens the app. Your decisions in Results are kept. Switch off to manage the main labels yourself (for example after importing labels)." }))),
@@ -1787,7 +1881,7 @@ function datasetModal(ds) {
     h("div", { class: "row" }, h("button", { class: "btn danger", type: "button", onclick: () => deleteDataset(ds) }, "Delete this dataset…"))));
   form.addEventListener("submit", async e => { e.preventDefault(); err.textContent = "";
     if (!name.value.trim()) { err.textContent = "Give it a name."; return; } go.disabled = true;
-    const body = { name: name.value.trim(), description: desc.value.trim(), guidelines: guide.value, votes_needed: +votes.value, hidden: hidden.checked, labels_by: owner.value || null, auto_labels: auto.checked };
+    const body = { name: name.value.trim(), description: desc.value.trim(), guidelines: guide.value, votes_needed: +votes.value, hidden: hidden.checked, labels_by: owner.value || null, auto_labels: auto.checked, image_type: itype.value, auto_predict: pred.checked };
     const { error } = isNew ? await sb.from("datasets").insert(body) : await sb.from("datasets").update(body).eq("id", ds.id);
     if (error) { err.textContent = errText(error); go.disabled = false; return; }
     closeModal(); toast(isNew ? "Dataset created. Now add images to it." : "Saved"); goHome(); });
@@ -1976,9 +2070,12 @@ function uploadModal() {
     }
     if (failed.length) status.append(h("pre", { class: "small", style: "white-space:pre-wrap", text: failed.join("\n") }));
     go.disabled = false; go.textContent = "Upload more"; await loadDataset(S.ds);
+    const m = modelFor(); if (m && S.ds.auto_predict && todo.length > failed.length) { await loadModels(); const mm = modelFor();
+      status.append(h("div", { class: "banner " + (helperOnline(mm) ? "info" : ""), style: "margin-top:8px", text: helperOnline(mm) ? `🤖 ${mm.name} is drawing suggestions for the new images now (about 20 s each). They appear in Draw boxes as "Fix the model's suggestions".` : `🤖 The model helper isn't running, so no suggestions yet. Double-click code\collab_web\model_helper\start_model_helper.bat on your laptop; it picks these images up straight away.` })); }
   };
   openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Add images to " + S.ds.name }),
     h("div", { class: "small muted", text: "JPEG, PNG, WebP or BMP. Images keep their full size in pixels, so boxes line up with the originals. Files already in the dataset are skipped." }),
+    modelFor() && S.ds.auto_predict ? h("div", { class: "small", text: `🤖 ${typeName(S.ds.image_type)} dataset: ${modelFor().name} will suggest boxes for the new images${helperOnline(modelFor()) ? " (model helper is running)" : ". Start the model helper on your laptop so it can."}` }) : null,
     h("label", { class: "field" }, h("span", { text: "Pick files" }), files), h("label", { class: "field" }, h("span", { text: "…or a whole folder" }), folder),
     h("label", { class: "row small", for: "upShrink" }, shrink, "Re-save photos over 3 MB as high-quality JPEG to fit the free storage (1 GB)"),
     bar, status, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: () => { closeModal(); goHome(); } }, "Close"))));
