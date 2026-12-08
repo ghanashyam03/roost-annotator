@@ -337,7 +337,7 @@ async function loadDataset(ds, opt = {}) {
   S.ds = ds;
   const [imgs] = await Promise.all([fetchImages(ds, !opt.cached), opt.cached ? flushQueue() : null]);
   S.images = imgs; S.imgById = new Map(S.images.map(i => [i.id, i]));
-  await loadSummary();
+  await Promise.all([loadSummary(), loadPreds()]);
 }
 
 // ------------------------------------------------------------------ background saving
@@ -410,6 +410,41 @@ async function modelSuggestion(im) {
   const { data } = await sb.from("predictions").select("boxes,status,created_at").eq("image_id", im.id).eq("model_id", m.id).maybeSingle();
   return data && data.status === "done" ? Object.assign({ model: m }, data) : null;
 }
+// Quick check also asks about the model's boxes (dataset setting quick_model): on images whose main labels aren't
+// finished, every model box that no main-label box covers. Answers on a model box that a main-label box covers (for
+// example once the main labels picked it up) count for that main-label box. Same rule as dataset_overview() in the database.
+async function loadPreds() {
+  S.preds = new Map(); S.covCache = new Map();
+  const m = modelFor(); if (!m || S.ds.quick_model === false) return;
+  const ps = await fetchAll(() => sb.from("predictions").select("image_id,boxes,images!inner(dataset_id)").eq("model_id", m.id).eq("status", "done").eq("images.dataset_id", S.ds.id).order("id"));
+  const target = "model:" + m.key;
+  for (const p of ps) S.preds.set(p.image_id, { target, boxes: (p.boxes || []).filter(isCheckable) });
+}
+function modelCover(im) {   // -> { free: model boxes asked on their own, byRef: ref id -> [summary keys of the model boxes it covers], target }
+  const c = S.covCache && S.covCache.get(im.id); if (c && c.ref === im.reference) return c.v;
+  const p = S.preds && S.preds.get(im.id), v = { free: [], byRef: new Map(), target: p ? p.target : null };
+  if (p && ((im.reference || {}).status || "NONE") !== "COMPLETE") {
+    const ref = refBoxes(im).filter(isCheckable);
+    for (const b of p.boxes) { const r = ref.find(x => matches(x, b));
+      if (!r) v.free.push(b); else { if (!v.byRef.has(r.id)) v.byRef.set(r.id, []); v.byRef.get(r.id).push(im.id + "|" + p.target + "|" + b.id); } }
+  }
+  S.covCache.set(im.id, { ref: im.reference, v }); return v;
+}
+// answers on a main-label box, plus answers on model boxes it covers
+function refSummary(im, b) {
+  const keys = [im.id + "|ref|" + b.id, ...(modelCover(im).byRef.get(b.id) || [])];
+  let out = null;
+  for (const k of keys) { const r = S.summary.get(k); if (!r) continue;
+    if (!out) out = { n: 0, bat: 0, not_bat: 0, unsure: 0, off: 0, mine: null };
+    for (const f of ["n", "bat", "not_bat", "unsure", "off"]) out[f] += r[f] || 0; out.mine = out.mine || r.mine; }
+  return out;
+}
+// the box a Quick check answer was about (a main-label box or a model box)
+function voteBox(v) {
+  const im = S.imgById.get(v.image_id) || {};
+  if (String(v.target).startsWith("model:")) { const p = S.preds && S.preds.get(v.image_id); const b = p && p.boxes.find(x => x.id === v.box_id); return b ? Object.assign({ model: true }, b) : null; }
+  return refBoxes(im).find(x => x.id === v.box_id) || null;
+}
 function refBoxes(img) { return (img.reference && img.reference.boxes) || []; }
 function batSize() {
   const s = []; for (const im of S.images) for (const b of refBoxes(im)) if (labelOf(b.label).role === "positive") s.push(Math.max(b.x2 - b.x1, b.y2 - b.y1));
@@ -417,7 +452,7 @@ function batSize() {
 }
 // box status from votes against the reference
 function boxStatus(img, b) {
-  const r = S.summary.get(img.id + "|ref|" + b.id);
+  const r = refSummary(img, b);
   const expect = LABEL_TO_ANSWER[b.label];
   if (b.dec) return { st: "decided", r };
   if (!r || r.n < votesNeeded()) return { st: "pending", r };
@@ -689,7 +724,7 @@ function datasetCard(ds, ov, pv) {
     h("div", { class: "progress" }, h("i", { style: `width:${pct}%` })),
     total ? h("button", { class: "task main", type: "button", onclick: () => open(startQuickCheck) }, h("strong", { text: "Quick check" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Is this a bat? One box at a time." }))
       : imgs.length ? h("div", { class: "task", style: "cursor:default;opacity:.75" }, h("strong", { text: "Quick check · not open yet" }), h("span"),
-        h("span", { class: "muted", text: S.me.is_admin ? (ds.auto_labels ? "Quick check asks people to confirm the main labels. They are built automatically from everyone's drawn boxes and taps, so it opens as soon as someone has drawn or tapped bats." : "Quick check asks people to confirm the main labels, and this dataset has none yet. Import labels or switch on automatic main labels in Settings.") : "Opens once this dataset has labels to check. Until then, use Find missed bats or Draw boxes." })) : null,
+        h("span", { class: "muted", text: S.me.is_admin ? (ds.auto_labels ? "Quick check asks people to confirm the main labels and the model's suggested boxes. They are built automatically from everyone's drawn boxes and taps, so it opens as soon as someone has drawn or tapped bats." : "Quick check asks people to confirm the main labels, and this dataset has none yet. Import labels or switch on automatic main labels in Settings.") : "Opens once this dataset has labels to check. Until then, use Find missed bats or Draw boxes." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(startFindMissed) }, h("strong", { text: "Find missed bats" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Tap bats that have no box." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(openDrawPicker) }, h("strong", { text: "Draw boxes" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Label an image, or correct someone's labels." })) : null);
   if (ds.guidelines) card.append(h("details", null, h("summary", { class: "small", text: "Guidelines" }), h("div", { class: "small", style: "white-space:pre-wrap;margin-top:6px", text: ds.guidelines })));
@@ -723,7 +758,7 @@ async function openModels() {
   const page = h("div", { class: "page" }); main.append(page);
   page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Models" })));
   page.append(h("div", { class: "panel small" }, h("strong", { text: "How it works" }),
-    h("div", { text: "Each dataset has an image type (Thermal, RGB or Other, in its Settings). When images are added, the model for that type draws its suggested boxes. Everyone can then pick \"Fix the model's suggestions\" in Draw boxes and correct them; what they save is their own work. Suggestions are kept apart: they are never the main labels and never count as anyone's answers." }),
+    h("div", { text: "Each dataset has an image type (Thermal, RGB or Other, in its Settings). When images are added, the model for that type draws its suggested boxes. People check them two ways: Quick check asks Bat / Not a bat / Not sure for each suggested box (switch off per dataset in Settings), and \"Fix the model's suggestions\" in Draw boxes lets someone correct a whole image; what they save is their own work. The model's boxes never become main labels by themselves and never count as anyone's answer: only people's answers do." }),
     h("div", { text: "The models run on your laptop's GPU through the model helper. Keep it open while you upload: double-click" }),
     h("div", { class: "mono", text: "code\\collab_web\\model_helper\\start_model_helper.bat" }),
     h("div", { text: "The first time it asks for your username and PIN. Images added while it was closed are picked up the next time it starts. To add a model of your own (for example for RGB), put a folder in model_helper\\models\\ with model.json and predict.py; the README there explains the two files." })));
@@ -748,7 +783,7 @@ async function openModels() {
 }
 async function redoSuggestions(ds, m, failedOnly) {
   if (!(await confirmModal({ title: failedOnly ? "Try the failed images again?" : `Redo all suggestions for "${ds.name}"?`, confirmLabel: failedOnly ? "Retry" : "Redo",
-    body: failedOnly ? "The model helper will try them again the next time it checks." : "The model's current suggestions for this dataset are removed and made again by the model helper. Nobody's own work changes." }))) return;
+    body: failedOnly ? "The model helper will try them again the next time it checks." : "The model's current suggestions for this dataset are removed and made again by the model helper. Nobody's own work changes, but Quick check answers given on the old suggested boxes stop counting." }))) return;
   const ids = (await fetchAll(() => sb.from("images").select("id").eq("dataset_id", ds.id).order("id"))).map(r => r.id);
   for (let k = 0; k < ids.length; k += 200) { let q = sb.from("predictions").delete().eq("model_id", m.id).in("image_id", ids.slice(k, k + 200)); if (failedOnly) q = q.eq("status", "failed"); const { error } = await q; if (error) { toast(errText(error)); break; } }
   toast(helperOnline(m) ? "Queued: the model helper is on it" : "Queued: start the model helper to make them"); openModels();
@@ -770,10 +805,15 @@ function buildQueue() {
   const items = [];
   for (const im of S.images) for (const b of refBoxes(im)) {
     if (!isCheckable(b) || b.dec) continue;
-    const r = S.summary.get(im.id + "|ref|" + b.id);
+    const r = refSummary(im, b);
     if (r && (r.mine || r.n >= votesNeeded())) continue;
     items.push({ img: im, box: b, target: "ref", n: r ? r.n : 0, pri: labelOf(b.label).role === "ignore" ? 0 : 1 });
   }
+  for (const im of S.images) { const mc = modelCover(im); for (const b of mc.free) {
+    const r = S.summary.get(im.id + "|" + mc.target + "|" + b.id);
+    if (r && (r.mine || r.n >= votesNeeded())) continue;
+    items.push({ img: im, box: b, target: mc.target, n: r ? r.n : 0, pri: labelOf(b.label).role === "ignore" ? 0 : 1 });
+  } }
   // people spread across images: each person gets their own image order
   const order = new Map(seededShuffle(S.images.map(i => i.id), S.me.id).map((id, k) => [id, k]));
   items.sort((a, b) => a.pri - b.pri || (a.n ? 0 : 1) - (b.n ? 0 : 1) || order.get(a.img.id) - order.get(b.img.id) || (a.box.y1 - b.box.y1) || (a.box.x1 - b.box.x1));
@@ -810,7 +850,7 @@ async function startQuickCheck() {
   W = { pic: null, cur: null, panTool: false,
     overlay(x) {
       const it = W.cur; if (!it || W.picId !== it.img.id) return;
-      if (showOthers) for (const b of refBoxes(it.img)) if (b !== it.box && isCheckable(b)) strokeBox(x, b, labelOf(b.label).color, { width: 1, alpha: .7, dash: [3, 3] });
+      if (showOthers) for (const b of refBoxes(it.img).filter(isCheckable).concat(modelCover(it.img).free)) if (b !== it.box) strokeBox(x, b, labelOf(b.label).color, { width: 1, alpha: .7, dash: [3, 3] });
       const b = fixing || it.box;
       strokeBox(x, b, "#ffffff", { width: 2, halo: true, brackets: true });
       if (fixing) for (const [hx, hy] of handles(fixing)) { const sx = hx * V.scale + V.ox, sy = hy * V.scale + V.oy; x.fillStyle = "#fff"; x.fillRect(sx - 5, sy - 5, 10, 10); }
@@ -1426,7 +1466,7 @@ const labelsOwner = () => S.ds && S.ds.labels_by ? personName(S.ds.labels_by) : 
 function computeConsensus(act, opt = {}) {
   const useMain = opt.useMain !== false, OWNER = S.ds.labels_by || MAIN;   // the main labels vote as the person they belong to
   const layersByImg = new Map(); for (const l of act.layers) { if (!layersByImg.has(l.image_id)) layersByImg.set(l.image_id, []); layersByImg.get(l.image_id).push(l); }
-  const votesByBox = new Map(); for (const v of act.votes) { const k = v.image_id + "|" + v.box_id; if (!votesByBox.has(k)) votesByBox.set(k, []); votesByBox.get(k).push(v); }
+  const votesByBox = new Map(); for (const v of act.votes) { const k = v.image_id + "|" + (v.target || "ref") + "|" + v.box_id; if (!votesByBox.has(k)) votesByBox.set(k, []); votesByBox.get(k).push(v); }
   const checksByImg = new Map(); for (const c of act.checks) { if (!checksByImg.has(c.image_id)) checksByImg.set(c.image_id, []); checksByImg.get(c.image_id).push(c); }
   const groups = [];   // { im, members:[{src, label, box}], ballots: Map(src -> {label, box?}) }
   for (const im of S.images) {
@@ -1441,15 +1481,20 @@ function computeConsensus(act, opt = {}) {
       return best;
     };
     for (const b of ref) { const c = add(MAIN, b.label, b); c.refIds.add(b.id); }
+    // model boxes people answered about in Quick check (the model itself never votes)
+    const pr = S.preds && S.preds.get(im.id);
+    if (pr) for (const b of pr.boxes) { const key = im.id + "|" + pr.target + "|" + b.id; if (!votesByBox.has(key)) continue; const c = add("M:" + b.id, b.label, b); (c.modelKeys = c.modelKeys || []).push(key); }
     for (const l of lays) for (const b of l.boxes || []) if (isCheckable(b)) add("L:" + l.profile_id, b.label, b);
     for (const ch of checks) for (const b of ch.added || []) add("F:" + ch.profile_id, b.label, b);
     for (const c of cl) {
+      // a place only the model marked counts once it has had all its Quick check answers (not on one person's say-so)
+      if (c.members.every(m => m.src.startsWith("M:")) && c.modelKeys.reduce((n, k) => n + votesByBox.get(k).length, 0) < votesNeeded()) continue;
       const ballots = new Map();   // person-level source -> {label, box}
       const put = (who, label, box) => { if (!ballots.has(who)) ballots.set(who, { label, box }); };
       // a person's own drawing / tap counts before the main labels they own (their newer, deliberate answer)
-      for (const m of c.members.slice().sort((x, y) => (x.src === MAIN) - (y.src === MAIN))) { if (m.src === MAIN && !useMain) continue; const who = m.src === MAIN ? OWNER : m.src.slice(2); put(who, m.label, m.box); }
+      for (const m of c.members.slice().sort((x, y) => (x.src === MAIN) - (y.src === MAIN))) { if ((m.src === MAIN && !useMain) || m.src.startsWith("M:")) continue; const who = m.src === MAIN ? OWNER : m.src.slice(2); put(who, m.label, m.box); }
       // quick check answers on the main-label box(es) in this group
-      for (const id of c.refIds) for (const v of votesByBox.get(im.id + "|" + id) || []) {
+      for (const key of [...[...c.refIds].map(id => im.id + "|ref|" + id), ...(c.modelKeys || [])]) for (const v of votesByBox.get(key) || []) {
         const lab = v.answer === "not_bat" ? "NOT" : v.answer === "unsure" ? "AMBIGUOUS" : "BAT";
         const box = v.answer === "off" && v.fixed_box ? v.fixed_box : null;
         if (ballots.has(v.profile_id)) { const b = ballots.get(v.profile_id); if (!b.box && box) b.box = box; } else ballots.set(v.profile_id, { label: lab, box });
@@ -1620,8 +1665,8 @@ function drawnBundle(act, pid) {
         annotations: (l.boxes || []).map((b, k) => ({ annotation_id: `${imageId}_${b.label}_d${String(k + 1).padStart(3, "0")}`, label: b.label, class_label: b.label, x_center: (b.x1 + b.x2) / 2, y_center: (b.y1 + b.y2) / 2, bbox_x1: b.x1, bbox_y1: b.y1, bbox_x2: b.x2, bbox_y2: b.y2, confidence: "HIGH", notes: "drawn" })) }; }).filter(Boolean) })) };
 }
 function answerRows(act, pid) {
-  return act.votes.filter(v => !pid || v.profile_id === pid).map(v => { const im = S.imgById.get(v.image_id) || {}; const b = refBoxes(im).find(x => x.id === v.box_id) || {};
-    return { filename: im.filename, box_id: b.aid || v.box_id, main_label: b.label || "(removed)", person: personName(v.profile_id), answer: v.answer,
+  return act.votes.filter(v => !pid || v.profile_id === pid).map(v => { const im = S.imgById.get(v.image_id) || {}; const b = voteBox(v) || {};
+    return { filename: im.filename, box_id: b.aid || v.box_id, main_label: b.model ? "(model's " + labelOf(b.label).name + " box)" : b.label || "(removed)", person: personName(v.profile_id), answer: v.answer,
       box_x1: b.x1 ?? "", box_y1: b.y1 ?? "", box_x2: b.x2 ?? "", box_y2: b.y2 ?? "",
       fixed_box: v.fixed_box ? [v.fixed_box.x1, v.fixed_box.y1, v.fixed_box.x2, v.fixed_box.y2].map(n => n.toFixed(2)).join(" ") : "", answered_at: v.created_at }; });
 }
@@ -1659,9 +1704,9 @@ function computeStats({ votes, checks, layers }) {
   for (const v of votes) {
     const p = P(v.profile_id); p.votes++; p[v.answer]++; p.times.push(new Date(v.created_at).getTime()); stamp(p, v.created_at);
     const x = pi(p, v.image_id); x.votes++;
-    const r = refById.get(v.image_id + "|" + v.box_id);
+    const r = (v.target || "ref") === "ref" ? refById.get(v.image_id + "|" + v.box_id) : null;
     if (r) { const exp = LABEL_TO_ANSWER[r.label]; if (exp) { p.cmpRef++; x.cmp++; const ok = v.answer === exp || (v.answer === "off" && exp === "bat"); if (ok) { p.agreeRef++; x.agree++; } } }
-    const k = v.image_id + "|" + v.box_id; if (!byBox.has(k)) byBox.set(k, []); byBox.get(k).push(v);
+    const k = v.image_id + "|" + (v.target || "ref") + "|" + v.box_id; if (!byBox.has(k)) byBox.set(k, []); byBox.get(k).push(v);
   }
   const norm = a => (a === "off" ? "bat" : a);
   for (const list of byBox.values()) if (list.length > 1) for (const v of list) for (const w of list) if (v !== w) { const p = P(v.profile_id); p.cmpPeer++; if (norm(v.answer) === norm(w.answer)) p.agreePeer++; }
@@ -1676,7 +1721,7 @@ function computeStats({ votes, checks, layers }) {
   const imgs = S.images.map(im => {
     const boxes = refBoxes(im), c = {}; boxes.forEach(b => (c[b.label] = (c[b.label] || 0) + 1));
     const chk = boxes.filter(isCheckable); let full = 0, disputed = 0, answers = 0, decided = 0;
-    for (const b of chk) { const s = boxStatus(im, b); const r = S.summary.get(im.id + "|ref|" + b.id); if (r) answers += r.n; if (s.st === "disputed") disputed++; if (s.st === "decided") decided++; if (b.dec || (r && r.n >= votesNeeded())) full++; }
+    for (const b of chk) { const s = boxStatus(im, b); const r = refSummary(im, b); if (r) answers += r.n; if (s.st === "disputed") disputed++; if (s.st === "decided") decided++; if (b.dec || (r && r.n >= votesNeeded())) full++; }
     const areaN = areasOf(im).length, areaSeen = new Set(checks.filter(x => x.image_id === im.id).map(x => x.area));
     const taps = checks.filter(x => x.image_id === im.id).reduce((n, x) => n + (x.added || []).length, 0);
     const ls = layers.filter(l => l.image_id === im.id);
@@ -1799,7 +1844,9 @@ async function startDecide(kind, items) {
     if (!it) { W.pic = null; requestDraw(); info.textContent = "All done here."; sub.textContent = ""; btns.replaceChildren(h("button", { class: "btn primary", type: "button", onclick: async () => { await loadSummary(); openResults(); } }, "Back to results")); return; }
     if (W.picId !== it.img.id) { setMsg("Loading…"); try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg(errText(e)); return; } setMsg(""); }
     fixes = [];
-    if (it.r && it.r.off) { const { data } = await sb.from("votes").select("fixed_box").match({ image_id: it.img.id, target: "ref", box_id: it.box.id, answer: "off" }); fixes = (data || []).map(v => v.fixed_box).filter(Boolean); }
+    if (it.r && it.r.off) { const { data } = await sb.from("votes").select("target,box_id,fixed_box").eq("image_id", it.img.id).eq("answer", "off");
+      const keys = new Set([it.img.id + "|ref|" + it.box.id, ...(modelCover(it.img).byRef.get(it.box.id) || [])]);
+      fixes = (data || []).filter(v => keys.has(it.img.id + "|" + v.target + "|" + v.box_id)).map(v => v.fixed_box).filter(Boolean); }
     viewBox(it.box, W.pic.bmp.width, W.pic.bmp.height, true); requestDraw();
     const mk = (cls, label, action, extra) => h("button", { class: "ans " + cls, type: "button", onclick: () => { fixBoxToo = !!extra; apply(it, action); } }, label);
     if (kind === "finds") {
@@ -1860,7 +1907,8 @@ function datasetModal(ds) {
   const itype = h("select", { id: "dsType" }, ...IMAGE_TYPES.map(([v, t]) => h("option", { value: v, text: t }))); itype.value = ds.image_type || "thermal";
   const pred = h("input", { type: "checkbox", id: "dsPred" }); pred.checked = isNew ? true : ds.auto_predict !== false;
   const predNote = h("div", { class: "small muted" });
-  const syncPred = () => { const m = modelFor({ image_type: itype.value }); pred.disabled = !m;
+  const qm = h("input", { type: "checkbox", id: "dsQuickModel" }); qm.checked = isNew ? true : ds.quick_model !== false;
+  const syncPred = () => { const m = modelFor({ image_type: itype.value }); pred.disabled = !m; qm.disabled = !m;
     predNote.textContent = m ? `${m.name} draws suggested boxes on every image as it is added (the model helper runs it on your laptop). People can then fix them in Draw boxes. Suggestions never become main labels on their own.` : `There is no model for ${typeLower(itype.value)} images yet, so nothing is suggested. Add one in the model helper's models folder (see Models).`; };
   itype.onchange = syncPred; syncPred();
   const owner = h("select", { id: "dsOwner" }, h("option", { value: "", text: "Nobody in particular" }), ...[...S.people.values()].sort((a, b) => a.name.localeCompare(b.name)).map(p => h("option", { value: p.id, text: p.name })));
@@ -1871,6 +1919,7 @@ function datasetModal(ds) {
     h("label", { class: "field" }, h("span", { text: "Guidelines shown to helpers" }), guide),
     h("label", { class: "field" }, h("span", { text: "Image type" }), itype),
     h("label", { class: "row", for: "dsPred" }, pred, h("span", null, h("strong", { text: "Get model suggestions" }), predNote)),
+    h("label", { class: "row", for: "dsQuickModel" }, qm, h("span", null, h("strong", { text: "Ask about the model's boxes in Quick check" }), h("div", { class: "small muted", text: "People answer Bat / Not a bat / Not sure for each box the model suggested, on images whose main labels aren't finished (boxes the main labels already have are asked once, not twice). With automatic main labels on, boxes people confirm become main labels." }))),
     h("label", { class: "field" }, h("span", { text: "How many people should check each box in Quick check" }), votes),
     h("label", { class: "field" }, h("span", { text: "Whose labels are the main labels" }), owner, h("span", { class: "small muted", style: "font-weight:400", text: "Shown as the author in Results, and their vote in Combine everyone's work." })),
     h("label", { class: "row", for: "dsAuto" }, auto, h("span", null, h("strong", { text: "Build the main labels automatically from everyone's work" }), h("div", { class: "small muted", text: "Everyone's drawn boxes, taps and Quick check answers are combined into the main labels, updated whenever an admin opens the app. Your decisions in Results are kept. Switch off to manage the main labels yourself (for example after importing labels)." }))),
@@ -1881,7 +1930,7 @@ function datasetModal(ds) {
     h("div", { class: "row" }, h("button", { class: "btn danger", type: "button", onclick: () => deleteDataset(ds) }, "Delete this dataset…"))));
   form.addEventListener("submit", async e => { e.preventDefault(); err.textContent = "";
     if (!name.value.trim()) { err.textContent = "Give it a name."; return; } go.disabled = true;
-    const body = { name: name.value.trim(), description: desc.value.trim(), guidelines: guide.value, votes_needed: +votes.value, hidden: hidden.checked, labels_by: owner.value || null, auto_labels: auto.checked, image_type: itype.value, auto_predict: pred.checked };
+    const body = { name: name.value.trim(), description: desc.value.trim(), guidelines: guide.value, votes_needed: +votes.value, hidden: hidden.checked, labels_by: owner.value || null, auto_labels: auto.checked, image_type: itype.value, auto_predict: pred.checked, quick_model: qm.checked };
     const { error } = isNew ? await sb.from("datasets").insert(body) : await sb.from("datasets").update(body).eq("id", ds.id);
     if (error) { err.textContent = errText(error); go.disabled = false; return; }
     closeModal(); toast(isNew ? "Dataset created. Now add images to it." : "Saved"); goHome(); });
@@ -2135,8 +2184,8 @@ function exportReference() {
 }
 async function exportAnswers(checks) {
   const votes = await fetchAll(() => sb.from("votes").select("id,image_id,target,box_id,profile_id,answer,fixed_box,created_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id"));
-  const rows = (votes || []).map(v => { const im = S.imgById.get(v.image_id) || {}; const b = refBoxes(im).find(x => x.id === v.box_id) || {};
-    return { filename: im.filename, box_id: b.aid || v.box_id, label_at_export: b.label || "(removed)", person: personName(v.profile_id), answer: v.answer, fixed_box: v.fixed_box ? [v.fixed_box.x1, v.fixed_box.y1, v.fixed_box.x2, v.fixed_box.y2].map(n => n.toFixed(2)).join(" ") : "", answered_at: v.created_at }; });
+  const rows = (votes || []).map(v => { const im = S.imgById.get(v.image_id) || {}; const b = voteBox(v) || {};
+    return { filename: im.filename, box_id: b.aid || v.box_id, label_at_export: b.model ? "(model's " + labelOf(b.label).name + " box)" : b.label || "(removed)", person: personName(v.profile_id), answer: v.answer, fixed_box: v.fixed_box ? [v.fixed_box.x1, v.fixed_box.y1, v.fixed_box.x2, v.fixed_box.y2].map(n => n.toFixed(2)).join(" ") : "", answered_at: v.created_at }; });
   const frows = []; for (const c of checks) for (const b of c.added || []) { const im = S.imgById.get(c.image_id) || {}; frows.push({ filename: im.filename, person: personName(c.profile_id), label: b.label, x1: b.x1.toFixed(2), y1: b.y1.toFixed(2), x2: b.x2.toFixed(2), y2: b.y2.toFixed(2) }); }
   const base = `${S.ds.name.replace(/[^A-Za-z0-9]+/g, "-")}_${stamp()}`;
   download(base + "_quick_answers.csv", toCsv(rows, ["filename", "box_id", "label_at_export", "person", "answer", "fixed_box", "answered_at"]), "text/csv");
