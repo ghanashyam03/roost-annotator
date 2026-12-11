@@ -156,7 +156,7 @@ const CSV_FIELDS = ["image_id","filename","annotation_id","bat_id","label","clas
   "bbox_x1","bbox_y1","bbox_x2","bbox_y2","bbox_width","bbox_height","image_width","image_height","confidence","notes"];
 const ANSWER_TO_LABEL = { bat: "BAT", unsure: "AMBIGUOUS", not_bat: null, off: "BAT" };
 const LABEL_TO_ANSWER = { BAT: "bat", AMBIGUOUS: "unsure" };
-const ROUND = 40, MATCH_PX = 7, MATCH_EXPAND = 5;
+const MATCH_PX = 7, MATCH_EXPAND = 5;
 const WEB_TYPES = ["image/jpeg", "image/png", "image/webp", "image/gif"];
 
 // ------------------------------------------------------------------ state
@@ -324,7 +324,7 @@ async function loadDatasets() {
   const { data, error } = await sb.from("datasets").select("*").order("created_at");
   if (error) throw error; S.datasets = data || [];
 }
-// Image rows (with their main labels) change rarely: reuse them for a few minutes instead of downloading again.
+// Image rows (with their combined labels) change rarely: reuse them for a few minutes instead of downloading again.
 const dsCache = new Map();   // dataset id -> { at, promise }
 function fetchImages(ds, fresh) {
   const c = dsCache.get(ds.id);
@@ -337,7 +337,7 @@ async function loadDataset(ds, opt = {}) {
   S.ds = ds;
   const [imgs] = await Promise.all([fetchImages(ds, !opt.cached), opt.cached ? flushQueue() : null]);
   S.images = imgs; S.imgById = new Map(S.images.map(i => [i.id, i]));
-  await Promise.all([loadSummary(), loadPreds()]);
+  await Promise.all([loadSummary(), loadPreds(), loadLayers()]);
 }
 
 // ------------------------------------------------------------------ background saving
@@ -384,21 +384,45 @@ async function imageBlob(path) {
   try { const c = await caches.open(IMG_CACHE); await c.put(key, new Response(data, { headers: { "content-type": data.type || "image/jpeg" } })); } catch {}
   return data;
 }
+// Every Quick check answer of this dataset (S.votesByImg) and the per-box tally built from them (S.summary).
 async function loadSummary() {
-  const data = await fetchAll(() => sb.rpc("vote_summary", { p_dataset: S.ds.id }));
-  S.summary = new Map(data.map(r => [r.image_id + "|" + r.target + "|" + r.box_id, r]));
+  const votes = await fetchAll(() => sb.from("votes").select("image_id,target,box_id,profile_id,answer,fixed_box,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id"));
+  S.votesByImg = new Map(); for (const v of votes) { delete v.images; if (!S.votesByImg.has(v.image_id)) S.votesByImg.set(v.image_id, []); S.votesByImg.get(v.image_id).push(v); }
+  rebuildSummary();
+}
+function rebuildSummary() {
+  S.summary = new Map();
+  for (const list of S.votesByImg.values()) for (const v of list) { const k = v.image_id + "|" + v.target + "|" + v.box_id; let r = S.summary.get(k);
+    if (!r) S.summary.set(k, r = { image_id: v.image_id, target: v.target, box_id: v.box_id, n: 0, bat: 0, not_bat: 0, unsure: 0, off: 0, mine: null });
+    r.n++; r[v.answer]++; if (v.profile_id === S.me.id) r.mine = v.answer; }
+}
+const sameVote = (a, b) => a.image_id === b.image_id && a.target === b.target && a.box_id === b.box_id && a.profile_id === b.profile_id;
+function setLocalVote(v) { const l = S.votesByImg.get(v.image_id) || []; S.votesByImg.set(v.image_id, l.filter(x => !sameVote(x, v)).concat([v])); }
+function dropLocalVote(v) { const l = S.votesByImg.get(v.image_id) || []; S.votesByImg.set(v.image_id, l.filter(x => !sameVote(x, v))); }
+// fresh answers for one image (others may be answering at the same time), plus my answers still waiting to be saved
+async function refreshImageVotes(im) {
+  const { data, error } = await sb.from("votes").select("image_id,target,box_id,profile_id,answer,fixed_box").eq("image_id", im.id);
+  if (error) return;
+  S.votesByImg.set(im.id, data || []);
+  for (const op of Q.list) { if (op.table !== "votes" || op.pid !== S.me.id) continue;
+    if (op.kind === "delete") { if (op.match.image_id === im.id) dropLocalVote(op.match); } else if (op.row.image_id === im.id) setLocalVote(op.row); }
+}
+// everyone's drawn versions (Draw boxes) for this dataset
+async function loadLayers() {
+  S.layers = await fetchAll(() => sb.from("layers").select("id,image_id,profile_id,status,boxes,updated_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id"));
+  S.layerById = new Map(S.layers.map(l => [String(l.id), l]));
 }
 async function loadPeople() {
   const { data } = await sb.from("profiles").select("id,name,is_admin");
   S.people = new Map((data || []).map(p => [p.id, p]));
 }
 const personName = id => (S.people.get(id) || {}).name || "Someone";
-// where a drawn version started: blank, the main labels, a model's suggestions ("model:<key>") or someone's version
-const startedFrom = b => b === "blank" ? "blank" : b === "reference" ? "main labels" : String(b || "").startsWith("model:") ? "model suggestions" : personName(b);
+// where a drawn version started: blank, the combined labels, a model's suggestions ("model:<key>") or someone's version
+const startedFrom = b => b === "blank" ? "blank" : b === "reference" ? "combined labels" : String(b || "").startsWith("model:") ? "model suggestions" : personName(b);
 
 // ------------------------------------------------------------------ model suggestions
 // Models run on the admin's computer (model_helper/roost_model_helper.py) and store their boxes in `predictions`,
-// separate from everyone's labels: never main labels, never anyone's work. People can start from them in Draw boxes.
+// separate from everyone's labels: never combined labels, never anyone's work. People can start from them in Draw boxes.
 const IMAGE_TYPES = [["thermal", "Thermal"], ["rgb", "RGB (normal colour photos)"], ["other", "Other"]];
 const typeName = t => (IMAGE_TYPES.find(x => x[0] === t) || [t, t])[1].split(" (")[0];
 const typeLower = t => t === "rgb" ? "RGB" : typeName(t).toLowerCase();
@@ -410,41 +434,39 @@ async function modelSuggestion(im) {
   const { data } = await sb.from("predictions").select("boxes,status,created_at").eq("image_id", im.id).eq("model_id", m.id).maybeSingle();
   return data && data.status === "done" ? Object.assign({ model: m }, data) : null;
 }
-// Quick check also asks about the model's boxes (dataset setting quick_model): on images whose main labels aren't
-// finished, every model box that no main-label box covers. Answers on a model box that a main-label box covers (for
-// example once the main labels picked it up) count for that main-label box. Same rule as dataset_overview() in the database.
 async function loadPreds() {
-  S.preds = new Map(); S.covCache = new Map();
-  const m = modelFor(); if (!m || S.ds.quick_model === false) return;
+  S.preds = new Map();
+  const m = modelFor(); if (!m) return;
   const ps = await fetchAll(() => sb.from("predictions").select("image_id,boxes,images!inner(dataset_id)").eq("model_id", m.id).eq("status", "done").eq("images.dataset_id", S.ds.id).order("id"));
   const target = "model:" + m.key;
   for (const p of ps) S.preds.set(p.image_id, { target, boxes: (p.boxes || []).filter(isCheckable) });
 }
-function modelCover(im) {   // -> { free: model boxes asked on their own, byRef: ref id -> [summary keys of the model boxes it covers], target }
-  const c = S.covCache && S.covCache.get(im.id); if (c && c.ref === im.reference) return c.v;
-  const p = S.preds && S.preds.get(im.id), v = { free: [], byRef: new Map(), target: p ? p.target : null };
-  if (p && ((im.reference || {}).status || "NONE") !== "COMPLETE") {
-    const ref = refBoxes(im).filter(isCheckable);
-    for (const b of p.boxes) { const r = ref.find(x => matches(x, b));
-      if (!r) v.free.push(b); else { if (!v.byRef.has(r.id)) v.byRef.set(r.id, []); v.byRef.get(r.id).push(im.id + "|" + p.target + "|" + b.id); } }
-  }
-  S.covCache.set(im.id, { ref: im.reference, v }); return v;
-}
-// answers on a main-label box, plus answers on model boxes it covers
-function refSummary(im, b) {
-  const keys = [im.id + "|ref|" + b.id, ...(modelCover(im).byRef.get(b.id) || [])];
-  let out = null;
-  for (const k of keys) { const r = S.summary.get(k); if (!r) continue;
-    if (!out) out = { n: 0, bat: 0, not_bat: 0, unsure: 0, off: 0, mine: null };
-    for (const f of ["n", "bat", "not_bat", "unsure", "off"]) out[f] += r[f] || 0; out.mine = out.mine || r.mine; }
-  return out;
-}
-// the box a Quick check answer was about (a main-label box or a model box)
+// The box a Quick check answer was about. target "ref" = a combined-labels box, "model:<key>" = a model box,
+// "layer:<id>" = a box in someone's drawn version.
 function voteBox(v) {
-  const im = S.imgById.get(v.image_id) || {};
-  if (String(v.target).startsWith("model:")) { const p = S.preds && S.preds.get(v.image_id); const b = p && p.boxes.find(x => x.id === v.box_id); return b ? Object.assign({ model: true }, b) : null; }
-  return refBoxes(im).find(x => x.id === v.box_id) || null;
+  const t = String(v.target || "ref");
+  if (t === "ref") { const im = S.imgById.get(v.image_id); return im ? refBoxes(im).find(x => x.id === v.box_id) || null : null; }
+  if (t.startsWith("model:")) { const p = S.preds && S.preds.get(v.image_id); const b = p && p.target === t && p.boxes.find(x => x.id === v.box_id); return b ? Object.assign({ from: "model" }, b) : null; }
+  if (t.startsWith("layer:")) { const l = S.layerById && S.layerById.get(t.slice(6)); const b = l && (l.boxes || []).find(x => x.id === v.box_id); return b ? Object.assign({ from: "layer", by: l.profile_id }, b) : null; }
+  return null;
 }
+function voteBoxLabel(v) {
+  const b = voteBox(v); if (!b) return "(box no longer there)";
+  const lab = labelOf(b.label).name;
+  return b.from === "model" ? `model's ${lab} box` : b.from === "layer" ? `${personName(b.by)}'s ${lab} box` : `combined labels: ${lab}`;
+}
+// Answers are about a PLACE on the image, not about one list: an answer given on any box (combined labels, the model's
+// suggestions or someone's drawn boxes) counts for every box that covers the same bat (same rule as the scoring:
+// centres within 7 px, or a centre inside the other box grown by 5 px). One answer per person per place.
+function placeSummary(im, box) {
+  const per = new Map();
+  for (const v of (S.votesByImg && S.votesByImg.get(im.id)) || []) { if (per.has(v.profile_id)) continue; const b = voteBox(v); if (b && matches(b, box)) per.set(v.profile_id, v); }
+  if (!per.size) return null;
+  const r = { n: per.size, bat: 0, not_bat: 0, unsure: 0, off: 0, mine: null, votes: [...per.values()] };
+  for (const v of per.values()) { r[v.answer]++; if (v.profile_id === S.me.id) r.mine = v.answer; }
+  return r;
+}
+const refSummary = placeSummary;
 function refBoxes(img) { return (img.reference && img.reference.boxes) || []; }
 function batSize() {
   const s = []; for (const im of S.images) for (const b of refBoxes(im)) if (labelOf(b.label).role === "positive") s.push(Math.max(b.x2 - b.x1, b.y2 - b.y1));
@@ -686,16 +708,16 @@ async function goHome() {
   if (S.me.is_admin) {
     const stale = S.datasets.filter(d => d.auto_labels && ov.get(d.id) && ov.get(d.id).last_work && (!d.auto_labels_at || new Date(ov.get(d.id).last_work) > new Date(d.auto_labels_at)));
     if (stale.length) {
-      holder.replaceChildren(h("div", { class: "muted", text: "Updating main labels from everyone's work…" }));
+      holder.replaceChildren(h("div", { class: "muted", text: "Updating combined labels from everyone's work…" }));
       let total = 0; for (const d of stale) { try { total += await autoUpdateLabels(d); } catch (e) { toast("Couldn't update " + d.name + ": " + errText(e)); } }
-      if (total) toast(`Main labels updated on ${total} image${total === 1 ? "" : "s"} from everyone's work`);
+      if (total) toast(`Combined labels updated on ${total} image${total === 1 ? "" : "s"} from everyone's work`);
       try { const [, o] = await Promise.all([loadDatasets(), sb.rpc("dataset_overview")]); ov = new Map((o.data || []).map(r => [r.dataset_id, r])); } catch {}
     }
   }
   holder.replaceChildren();
   if (!S.datasets.length) holder.append(h("div", { class: "panel" }, h("strong", { text: "No datasets yet." }),
     h("span", { class: "muted", text: S.me.is_admin ? "Create one with the button below." : "The admin hasn't added any images yet. Check back later." })));
-  for (const ds of S.datasets) holder.append(datasetCard(ds, ov.get(ds.id) || { images: 0, to_check: 0, checked: 0, mine: 0 }, pov.get(ds.id)));
+  for (const ds of S.datasets) holder.append(datasetCard(ds, ov.get(ds.id) || { images: 0, answers: 0, mine: 0 }, pov.get(ds.id)));
   if (S.me.is_admin && [...pov.values()].some(r => r.done + r.failed < r.images)) setTimeout(() => { if (!W && $("#main .cards") === holder && !$("#modal:not([hidden])")) goHome(); }, 20000);   // refresh while suggestions arrive
   if (S.datasets.length === 1) fetchImages(S.datasets[0]).catch(() => {});   // get the image list ready before a task is opened
   if (S.me.is_admin) page.append(h("div", { class: "panel" }, h("strong", { text: "Admin" }),
@@ -705,31 +727,28 @@ async function goHome() {
       h("button", { class: "btn", type: "button", onclick: () => openModels() }, "Models")),
     h("div", { class: "small muted", text: "Each dataset card has its own admin buttons: Results, Manage images, Add images, Import labels and Settings (rename, hide from helpers, answers per box, delete)." })));
   page.append(h("div", { class: "panel small" }, h("strong", { text: "What the tasks mean" }),
-    h("div", null, h("b", { text: "Quick check: " }), "you are shown one box at a time on the real image and answer Bat / Not a bat / Not sure. About 2 seconds each."),
+    h("div", null, h("b", { text: "Quick check: " }), "pick a list of boxes (the combined labels, the model's suggestions, or one person's drawn boxes), then go image by image answering Bat / Not a bat / Not sure for each box. About 2 seconds each."),
     h("div", null, h("b", { text: "Find missed bats: " }), "you look over one part of an image at a time and tap any bat that has no box."),
-    h("div", null, h("b", { text: "Draw boxes: " }), "the full editor. Label an image yourself, or start from someone's labels and correct them. Your copy is saved separately.")));
+    h("div", null, h("b", { text: "Draw boxes: " }), "the full editor. Label an image yourself, or start from someone's labels or the model's suggestions and correct them. Your copy is saved separately."),
+    h("div", null, h("b", { text: "Combined labels: " }), "each dataset's current best labels. They start from any labels the admin imported and are rebuilt from everyone's work: drawn boxes, missed-bat taps and Quick check answers. The model's boxes only get in once people confirm them in Quick check.")));
   if (!S.me.is_admin) page.append(h("div", { class: "row small" }, h("button", { class: "btn sm ghost", type: "button", onclick: adminCodeModal }, "Project admin? Unlock admin tools")));
 }
 function datasetCard(ds, ov, pv) {
   if (!S.me) return h("div");
-  const imgs = { length: ov.images }, total = ov.to_check, done = ov.checked, mine = ov.mine;
-  const pct = total ? Math.round(100 * done / total) : 0;
+  const imgs = { length: ov.images };
   let opening = false;
   const open = async fn => { if (opening) return; opening = true; setLoadingPage("Opening " + ds.name + "…");
     try { await loadDataset(ds, { cached: true }); fn(); } catch (e) { toast("Couldn't open: " + errText(e)); goHome(); } finally { opening = false; } };
   const card = h("div", { class: "card" },
     h("div", null, h("h3", { text: ds.name }), ds.hidden ? h("span", { class: "chip warn", text: "Hidden from helpers" }) : null, ds.description ? h("div", { class: "small muted", text: ds.description }) : null),
     !imgs.length ? h("div", { class: "small muted", text: S.me.is_admin ? "No images yet. Use Add images below." : "No images yet." }) : null,
-    h("div", { class: "small muted", text: `${imgs.length} images · ${total} boxes to check · ${pct}% checked · you've answered ${mine}` }),
-    h("div", { class: "progress" }, h("i", { style: `width:${pct}%` })),
-    total ? h("button", { class: "task main", type: "button", onclick: () => open(startQuickCheck) }, h("strong", { text: "Quick check" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Is this a bat? One box at a time." }))
-      : imgs.length ? h("div", { class: "task", style: "cursor:default;opacity:.75" }, h("strong", { text: "Quick check · not open yet" }), h("span"),
-        h("span", { class: "muted", text: S.me.is_admin ? (ds.auto_labels ? "Quick check asks people to confirm the main labels and the model's suggested boxes. They are built automatically from everyone's drawn boxes and taps, so it opens as soon as someone has drawn or tapped bats." : "Quick check asks people to confirm the main labels, and this dataset has none yet. Import labels or switch on automatic main labels in Settings.") : "Opens once this dataset has labels to check. Until then, use Find missed bats or Draw boxes." })) : null,
+    imgs.length ? h("div", { class: "small muted", text: `${imgs.length} images · ${ov.answers || 0} Quick check answers so far · ${ov.mine || 0} by you` }) : null,
+    imgs.length ? h("button", { class: "task main", type: "button", onclick: () => open(startQuickCheck) }, h("strong", { text: "Quick check" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Is this a bat? Pick a list (combined labels, the model, a person), then go image by image." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(startFindMissed) }, h("strong", { text: "Find missed bats" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Tap bats that have no box." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(openDrawPicker) }, h("strong", { text: "Draw boxes" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Label an image, or correct someone's labels." })) : null);
   if (ds.guidelines) card.append(h("details", null, h("summary", { class: "small", text: "Guidelines" }), h("div", { class: "small", style: "white-space:pre-wrap;margin-top:6px", text: ds.guidelines })));
   if (S.me.is_admin) card.append(modelLine(ds, ov, pv));
-  if (S.me.is_admin) card.append(h("div", { class: "small muted", text: ds.auto_labels ? `Main labels: built automatically from everyone's work${ds.auto_labels_at ? " · updated " + new Date(ds.auto_labels_at).toLocaleString() : ""}` : "Main labels: managed by you (imported / your decisions)" }));
+  if (S.me.is_admin) card.append(h("div", { class: "small muted", text: ds.auto_labels ? `Combined labels: built automatically from everyone's work${ds.auto_labels_at ? " · updated " + new Date(ds.auto_labels_at).toLocaleString() : ""}` : "Combined labels: managed by you (imported / your decisions)" }));
   if (S.me.is_admin) card.append(h("div", { class: "row" },
     h("button", { class: "btn sm", type: "button", onclick: () => open(openResults) }, "Results"),
     h("button", { class: "btn sm", type: "button", onclick: () => open(openStats) }, "Activity & stats"),
@@ -758,7 +777,7 @@ async function openModels() {
   const page = h("div", { class: "page" }); main.append(page);
   page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Models" })));
   page.append(h("div", { class: "panel small" }, h("strong", { text: "How it works" }),
-    h("div", { text: "Each dataset has an image type (Thermal, RGB or Other, in its Settings). When images are added, the model for that type draws its suggested boxes. People check them two ways: Quick check asks Bat / Not a bat / Not sure for each suggested box (switch off per dataset in Settings), and \"Fix the model's suggestions\" in Draw boxes lets someone correct a whole image; what they save is their own work. The model's boxes never become main labels by themselves and never count as anyone's answer: only people's answers do." }),
+    h("div", { text: "Each dataset has an image type (Thermal, RGB or Other, in its Settings). When images are added, the model for that type draws its suggested boxes. People check them two ways: in Quick check, pick \"The model's suggestions\" and answer Bat / Not a bat / Not sure for each box (can be switched off per dataset in Settings), and \"Fix the model's suggestions\" in Draw boxes lets someone correct a whole image; what they save is their own work. The model's boxes never become combined labels by themselves and never count as anyone's answer: only people's answers do." }),
     h("div", { text: "The models run on your laptop's GPU through the model helper. Keep it open while you upload: double-click" }),
     h("div", { class: "mono", text: "code\\collab_web\\model_helper\\start_model_helper.bat" }),
     h("div", { text: "The first time it asks for your username and PIN. Images added while it was closed are picked up the next time it starts. To add a model of your own (for example for RGB), put a folder in model_helper\\models\\ with model.json and predict.py; the README there explains the two files." })));
@@ -801,56 +820,79 @@ function adminCodeModal() {
 }
 
 // ================================================================== QUICK CHECK
-function buildQueue() {
-  const items = [];
-  for (const im of S.images) for (const b of refBoxes(im)) {
-    if (!isCheckable(b) || b.dec) continue;
-    const r = refSummary(im, b);
-    if (r && (r.mine || r.n >= votesNeeded())) continue;
-    items.push({ img: im, box: b, target: "ref", n: r ? r.n : 0, pri: labelOf(b.label).role === "ignore" ? 0 : 1 });
-  }
-  for (const im of S.images) { const mc = modelCover(im); for (const b of mc.free) {
-    const r = S.summary.get(im.id + "|" + mc.target + "|" + b.id);
-    if (r && (r.mine || r.n >= votesNeeded())) continue;
-    items.push({ img: im, box: b, target: mc.target, n: r ? r.n : 0, pri: labelOf(b.label).role === "ignore" ? 0 : 1 });
-  } }
-  // people spread across images: each person gets their own image order
-  const order = new Map(seededShuffle(S.images.map(i => i.id), S.me.id).map((id, k) => [id, k]));
-  items.sort((a, b) => a.pri - b.pri || (a.n ? 0 : 1) - (b.n ? 0 : 1) || order.get(a.img.id) - order.get(b.img.id) || (a.box.y1 - b.box.y1) || (a.box.x1 - b.box.x1));
-  // keep the round on few images: take the first item's image group first
-  const round = []; const byImg = new Map();
-  for (const it of items) { if (!byImg.has(it.img.id)) byImg.set(it.img.id, []); byImg.get(it.img.id).push(it); }
-  for (const it of items) { if (round.length >= ROUND) break; const g = byImg.get(it.img.id); if (!g) continue; byImg.delete(it.img.id); for (const x of g) { if (round.length >= ROUND) break; round.push(x); } }
-  return { round, remaining: items.length };
+// You first pick WHAT to check: the combined labels, the model's suggestions, or one person's drawn boxes. Then it goes
+// image by image (dataset order) through the boxes of that list that still need answers. A box is done once it has
+// `votes_needed` answers; answers are counted per place (placeSummary), so a spot answered in one list isn't asked again in another.
+function quickSources() {
+  const out = [];
+  out.push({ key: "main", name: "Combined labels", said: "The combined labels say",
+    desc: S.ds.auto_labels ? "The dataset's current best labels: what was imported plus everyone's work put together (drawn boxes, missed-bat taps, Quick check answers). The model's boxes are only in here after people have confirmed them."
+      : "The dataset's labels as they were imported or decided in Results.",
+    boxes: im => refBoxes(im).filter(b => isCheckable(b) && !b.dec).map(b => ({ box: b, target: "ref" })) });
+  const m = modelFor();
+  if (m && S.preds && S.preds.size && S.ds.quick_model !== false) out.push({ key: "model", name: "The model's suggestions", said: "The model said",
+    desc: `Every box ${m.name} drew, Bat or Not sure. Answers decide which of them go into the combined labels.`,
+    boxes: im => { const p = S.preds.get(im.id); return p ? p.boxes.map(b => ({ box: b, target: p.target })) : []; } });
+  const byPerson = new Map();
+  for (const l of S.layers || []) { if (l.profile_id === S.me.id) continue; if (!byPerson.has(l.profile_id)) byPerson.set(l.profile_id, new Map()); byPerson.get(l.profile_id).set(l.image_id, l); }
+  for (const [pid, ls] of [...byPerson].sort((a, b) => personName(a[0]).localeCompare(personName(b[0])))) out.push({ key: "layer:" + pid, name: `${personName(pid)}'s drawn boxes`, said: `${personName(pid)} marked it`,
+    desc: `The boxes ${personName(pid)} drew in Draw boxes (${ls.size} image${ls.size === 1 ? "" : "s"}).`,
+    boxes: im => { const l = ls.get(im.id); return l ? (l.boxes || []).filter(isCheckable).map(b => ({ box: b, target: "layer:" + l.id })) : []; } });
+  return out;
 }
+// boxes of a list on one image that still need my answer, top to bottom
+function pendingOn(src, im) {
+  return src.boxes(im).filter(it => { const r = placeSummary(im, it.box); return !(r && (r.mine || r.n >= votesNeeded())); })
+    .sort((a, b) => (a.box.y1 - b.box.y1) || (a.box.x1 - b.box.x1));
+}
+function sourceCounts(src) { let left = 0, imgs = 0, total = 0; for (const im of S.images) { total += src.boxes(im).length; const n = pendingOn(src, im).length; left += n; if (n) imgs++; } return { left, imgs, total }; }
 async function startQuickCheck() {
-  const q = buildQueue();
-  if (!q.round.length) { toast("Everything here has been checked. Thank you!"); return goHome(); }
-  const ui = workShell("Quick check");
-  const prog = h("div", { class: "progress" }, h("i")); const progTxt = h("span", { class: "mono small" });
-  const others = h("button", { class: "btn sm", type: "button", "aria-pressed": "false", title: "Show other boxes (O)" }, "Other boxes");
+  const srcs = quickSources(), rows = srcs.map(s => Object.assign({ s }, sourceCounts(s)));
+  const need = votesNeeded();
+  const opt = r => r.left
+    ? h("button", { class: "task", type: "button", onclick: () => { closeModal(); runQuickCheck(r.s); } }, h("strong", { text: r.s.name }), h("span", { text: "›" }),
+        h("span", { class: "muted", text: `${r.s.desc} ${r.left} box${r.left === 1 ? "" : "es"} left for you on ${r.imgs} image${r.imgs === 1 ? "" : "s"}.` }))
+    : h("div", { class: "task", style: "cursor:default;opacity:.7" }, h("strong", { text: r.s.name }), h("span", { text: r.total ? "✓" : "" }),
+        h("span", { class: "muted", text: `${r.s.desc} ${r.total ? "Nothing left for you here: every box is answered." : "No boxes yet."}` }));
+  openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Quick check: what do you want to check?" }),
+    h("p", { class: "small", style: "margin:0", text: `Pick a list of boxes. You then go image by image and answer Bat / Not a bat / Not sure for each of its boxes. Each box needs ${need} ${need === 1 ? "answer" : "people's answers"}, then it's done. Answers belong to the spot on the image, so a bat already answered in one list isn't asked again in another.` }),
+    ...rows.map(opt),
+    h("div", { class: "row" }, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel"))));
+}
+async function runQuickCheck(src) {
+  const ui = workShell("Quick check: " + src.name);
+  const imgs = S.images;
+  const imgSel = h("select", { title: "Jump to an image", style: "width:auto;max-width:46vw;padding:4px 6px;background:#1c2522;border-color:#2c3834;color:var(--stage-ink)" });
+  const progTxt = h("span", { class: "mono small" });
+  const others = h("button", { class: "btn sm", type: "button", "aria-pressed": "false", title: "Show this list's other boxes on the image (O)" }, "Other boxes");
   const whole = h("button", { class: "btn sm", type: "button", title: "Whole image (W)" }, "Whole image");
-  const back = h("button", { class: "btn sm", type: "button", title: "Back (Backspace)" }, "↶ Undo");
+  const back = h("button", { class: "btn sm", type: "button", title: "Undo your last answer (Backspace)" }, "↶ Undo");
+  const skip = h("button", { class: "btn sm", type: "button", title: "Skip to the next image (S)" }, "Next image ›");
   const help = h("button", { class: "btn sm ghost", type: "button" }, "?");
   const [cBtn, bBtn, pSel] = adjControls(() => requestDraw());
-  ui.bar.append(h("span", { class: "spacer" }), progTxt, prog, back, others, whole, cBtn, bBtn, pSel, help);
+  ui.bar.append(imgSel, h("span", { class: "spacer" }), progTxt, back, skip, others, whole, cBtn, bBtn, pSel, help);
   const qtext = h("div", { class: "qtext", text: "Is the box in the middle a bat?" });
-  const hint = h("div", { class: "hint", text: "Zoom with the wheel or two fingers, drag to look around. 1 Bat · 2 Not a bat · 3 Not sure · 4 Bat, but the box is off" });
+  const said = h("div", { class: "small", style: "text-align:center;opacity:.8" });
+  const hint = h("div", { class: "hint", text: "Zoom with the wheel or two fingers, drag to look around. 1 Bat · 2 Not a bat · 3 Not sure · 4 Bat, but the box is off · S next image" });
   const mk = (cls, label, sub, key, ans) => h("button", { class: "ans " + cls, type: "button", onclick: () => answer(ans) }, label, h("small", { text: sub + "  [" + key + "]" }));
   const answers = h("div", { class: "answers" }, mk("bat", "Bat", "clearly a bat", "1", "bat"), mk("no", "Not a bat", "leaf, bark, fork…", "2", "not_bat"), mk("unsure", "Not sure", "can't tell", "3", "unsure"), mk("off", "Box is off", "bat, wrong box", "4", "off"));
   const fixRow = h("div", { class: "row", hidden: true }, h("span", { class: "small", text: "Drag the box or its corners to fit the bat, then" }),
     h("button", { class: "btn primary", type: "button", onclick: () => saveFix() }, "Save fix"), h("button", { class: "btn", type: "button", onclick: () => cancelFix() }, "Cancel"));
-  ui.foot.append(qtext, answers, fixRow, hint);
+  const endRow = h("div", { class: "row", hidden: true, style: "justify-content:center" },
+    h("button", { class: "btn primary", type: "button", onclick: async () => { await flushQueue(); await loadSummary(); exitTo(() => { goHome(); startQuickCheck(); }); } }, "Check another list"),
+    h("button", { class: "btn", type: "button", onclick: () => exitWork() }, "Back to datasets"));
+  ui.foot.append(qtext, said, answers, fixRow, endRow, hint);
   ui.stage.classList.remove("draw");
 
-  let idx = 0, done = 0, history = [], showOthers = false, fixing = null, busy = false, finished = false;
-  const hintText = hint.textContent;
-  const total = q.round.length;
-  const updateProg = () => { prog.firstChild.style.width = (100 * done / total) + "%"; progTxt.textContent = `${done}/${total}`; back.disabled = !history.length; };
+  let ii = -1, cur = null, history = [], showOthers = false, fixing = null, busy = false, finished = false, opening = 0;
+  const exitTo = fn => { W = null; document.body.classList.remove("working"); fn(); };
+  const optText = k => { const im = imgs[k], n = pendingOn(src, im).length, t = src.boxes(im).length; return `${k + 1}/${imgs.length} · ${im.filename} · ${!t ? "no boxes" : n ? n + " left" : "done"}`; };
+  const fillSel = () => { const keep = imgSel.value; imgSel.replaceChildren(...imgs.map((im, k) => h("option", { value: k, text: optText(k) }))); imgSel.value = ii >= 0 ? String(ii) : keep; };
+  const totalLeft = () => imgs.reduce((n, im) => n + pendingOn(src, im).length, 0);
   W = { pic: null, cur: null, panTool: false,
     overlay(x) {
       const it = W.cur; if (!it || W.picId !== it.img.id) return;
-      if (showOthers) for (const b of refBoxes(it.img).filter(isCheckable).concat(modelCover(it.img).free)) if (b !== it.box) strokeBox(x, b, labelOf(b.label).color, { width: 1, alpha: .7, dash: [3, 3] });
+      if (showOthers) for (const o of src.boxes(it.img)) if (o.box !== it.box) strokeBox(x, o.box, labelOf(o.box.label).color, { width: 1, alpha: .7, dash: [3, 3] });
       const b = fixing || it.box;
       strokeBox(x, b, "#ffffff", { width: 2, halo: true, brackets: true });
       if (fixing) for (const [hx, hy] of handles(fixing)) { const sx = hx * V.scale + V.ox, sy = hy * V.scale + V.oy; x.fillStyle = "#fff"; x.fillRect(sx - 5, sy - 5, 10, 10); }
@@ -858,15 +900,17 @@ async function startQuickCheck() {
     onResize() { if (W.cur && W.pic && !fixing) viewBox(W.cur.box, W.pic.bmp.width, W.pic.bmp.height, false); },
     keys(e, k) {
       if (fixing) { if (k === "enter") saveFix(); else if (k === "escape") cancelFix(); else return false; return true; }
+      if (finished) return false;
       if (k === "1" || k === "b") answer("bat"); else if (k === "2" || k === "n") answer("not_bat"); else if (k === "3" || k === "u") answer("unsure"); else if (k === "4") answer("off");
-      else if (k === "backspace") undoLast(); else if (k === "o") toggleOthers(); else if (k === "w" || k === "f") showWhole(); else if (k === "z") zoomBack(); else if (k === "c") cBtn.click(); else return false;
+      else if (k === "backspace") undoLast(); else if (k === "s") nextImage(true); else if (k === "o") toggleOthers(); else if (k === "w" || k === "f") showWhole(); else if (k === "z") zoomBack(); else if (k === "c") cBtn.click(); else return false;
       return true;
     },
   };
   const toggleOthers = () => { showOthers = !showOthers; others.setAttribute("aria-pressed", String(showOthers)); requestDraw(); };
   const showWhole = () => { if (W.pic) viewFit(W.pic.bmp.width, W.pic.bmp.height, true); };
   const zoomBack = () => { if (W.cur && W.pic) viewBox(W.cur.box, W.pic.bmp.width, W.pic.bmp.height, true); };
-  others.onclick = toggleOthers; whole.onclick = showWhole; back.onclick = () => undoLast(); help.onclick = () => quickHelp();
+  others.onclick = toggleOthers; whole.onclick = showWhole; back.onclick = () => undoLast(); help.onclick = () => quickHelp(); skip.onclick = () => nextImage(true);
+  imgSel.onchange = () => openImage(+imgSel.value);
   bindStage({
     onDown(sx, sy) { if (!fixing) return null; const hn = hitHandle(fixing, sx, sy); if (hn) return { mode: "resize", hn };
       const [ix, iy] = toImg(sx, sy); if (ix >= fixing.x1 && ix <= fixing.x2 && iy >= fixing.y1 && iy <= fixing.y2) return { mode: "move", start: [ix, iy], orig: Object.assign({}, fixing) }; return null; },
@@ -876,52 +920,80 @@ async function startQuickCheck() {
       requestDraw(); },
     onUp() { fixing = normBox(fixing); requestDraw(); },
   });
-  async function show(i, animate) {
-    idx = i; const it = q.round[i]; W.cur = it; updateProg();
-    if (!it) return finish();
-    if (finished) { finished = false; answers.hidden = false; qtext.textContent = "Is the box in the middle a bat?"; hint.replaceChildren(hintText); }
+  // open image i: get its latest answers, then show its first box that still needs mine
+  async function openImage(i, startAt) {
+    const ticket = ++opening; ii = i; const im = imgs[i];
+    W.cur = null; setMsg("Loading image…");
+    await refreshImageVotes(im); if (ticket !== opening) return;
+    fillSel(); progTxt.dataset.left = totalLeft();
+    if (startAt) { cur = Object.assign({ img: im }, startAt); return show(false); }
+    const p = pendingOn(src, im);
+    if (!p.length) { setMsg(""); return nextImage(false); }
+    cur = Object.assign({ img: im }, p[0]); show(false);
+  }
+  // next image (after this one, wrapping round) that has boxes left for me
+  function nextImage(skipping) {
+    if (fixing) return;
+    for (let d = 1; d <= imgs.length; d++) { const j = (ii + d) % imgs.length; if (j === ii && !skipping) continue;
+      if (pendingOn(src, imgs[j]).length) { if (j <= ii && d > 1 && !skipping) toast("Going back to an image you skipped"); return openImage(j); } }
+    if (skipping && pendingOn(src, imgs[ii]).length) return toast("This is the only image with boxes left");
+    finish();
+  }
+  async function show(animate) {
+    const it = cur; W.cur = it; finished = false; answers.hidden = false; endRow.hidden = true; qtext.textContent = "Is the box in the middle a bat?";
+    const all = src.boxes(it.img), left = pendingOn(src, it.img).length, k = all.length - left + 1;
+    const r = placeSummary(it.img, it.box), need = votesNeeded();
+    progTxt.textContent = `box ${Math.min(k, all.length)} of ${all.length} on this image · ${progTxt.dataset.left || 0} left in this list`;
+    said.textContent = `${src.said}: ${labelOf(it.box.label).name} · ${r ? r.n : 0} of ${need} answers so far`;
+    back.disabled = !history.length; if (imgSel.options[ii]) { imgSel.options[ii].text = optText(ii); imgSel.value = String(ii); }
     const sameImg = W.pic && W.picId === it.img.id;
-    if (!sameImg) { setMsg("Loading image…"); W.picId = null; try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load this image: " + errText(e)); return; } setMsg(""); }
-    if (W.cur !== it) return;   // the person moved on while this image was loading
+    if (!sameImg) { setMsg("Loading image…"); W.picId = null; try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg("Couldn't load this image: " + errText(e)); return; } }
+    setMsg("");
+    if (W.cur !== it) return;   // moved on while this image was loading
     viewBox(it.box, W.pic.bmp.width, W.pic.bmp.height, sameImg && animate);
-    // preload the next image
-    const nextImgs = []; for (const x of q.round.slice(i + 1)) if (x.img.id !== it.img.id && !nextImgs.includes(x.img)) nextImgs.push(x.img); preload(nextImgs.slice(0, 2));
+    const nx = imgs.slice(ii + 1).find(im => pendingOn(src, im).length); if (nx) preload([nx]);
   }
   async function answer(ans) {
-    const it = W.cur; if (!it || fixing || busy || W.picId !== it.img.id) return;   // never answer a box that isn't on screen yet
+    const it = W.cur; if (!it || fixing || busy || finished || W.picId !== it.img.id) return;   // never answer a box that isn't on screen yet
     if (ans === "off") { fixing = Object.assign({}, it.box); answers.hidden = true; fixRow.hidden = false; qtext.textContent = "Fix the box"; requestDraw(); return; }
-    await submit(it, ans, null);
+    submit(it, ans, null);
   }
   function submit(it, ans, fixed) {
     if (busy) return; busy = true; setTimeout(() => (busy = false), 120);   // ignore an accidental double press
-    enqueue({ table: "votes", conflict: "image_id,target,box_id,profile_id", row: { image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id, answer: ans, fixed_box: fixed } });
-    if (!history.includes(it)) { history.push(it); done++; }
-    show(idx + 1, true);
+    const row = { image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id, answer: ans, fixed_box: fixed };
+    enqueue({ table: "votes", conflict: "image_id,target,box_id,profile_id", row });
+    setLocalVote(row); rebuildSummary(); history.push(it);
+    progTxt.dataset.left = Math.max(0, (+progTxt.dataset.left || 0) - 1);
+    const p = pendingOn(src, it.img);
+    if (p.length) { cur = Object.assign({ img: it.img }, p[0]); show(true); } else { fillSel(); nextImage(false); }
   }
   function saveFix() { const f = normBox(fixing); fixing = null; answers.hidden = false; fixRow.hidden = true; qtext.textContent = "Is the box in the middle a bat?";
     submit(W.cur, "off", { x1: f.x1, y1: f.y1, x2: f.x2, y2: f.y2 }); }
   function cancelFix() { fixing = null; answers.hidden = false; fixRow.hidden = true; qtext.textContent = "Is the box in the middle a bat?"; requestDraw(); }
   function undoLast() {
     if (busy || fixing) return; const it = history.pop(); if (!it) return;
-    enqueue({ table: "votes", kind: "delete", match: { image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id } });
-    done--; show(q.round.indexOf(it), true);
+    const match = { image_id: it.img.id, target: it.target, box_id: it.box.id, profile_id: S.me.id };
+    enqueue({ table: "votes", kind: "delete", match }); dropLocalVote(match); rebuildSummary();
+    progTxt.dataset.left = (+progTxt.dataset.left || 0) + 1;
+    const k = imgs.indexOf(it.img);
+    if (k !== ii) openImage(k, { box: it.box, target: it.target }); else { cur = it; show(true); }
   }
   function finish() {
-    finished = true; W.cur = null; requestDraw(); answers.hidden = true;
-    qtext.textContent = `Done — ${done} boxes checked. Thank you!`;
-    hint.replaceChildren(h("div", { class: "row", style: "justify-content:center" },
-      h("button", { class: "btn primary", type: "button", onclick: async () => { await flushQueue(); await loadSummary(); startQuickCheck(); } }, "Do another round"),
-      h("button", { class: "btn", type: "button", onclick: () => exitWork() }, "Back to datasets")));
+    finished = true; W.cur = null; cur = null; requestDraw(); answers.hidden = true; endRow.hidden = false; said.textContent = ""; fillSel();
+    progTxt.textContent = "0 left in this list";
+    qtext.textContent = `All done: every box in "${src.name}" has its answers or yours. Thank you!`;
   }
-  if (!lsGet("roost:seenQuickHelp", false)) { quickHelp(); lsSet("roost:seenQuickHelp", true); }
-  await show(0, false);
+  if (!lsGet("roost:seenQuickHelp2", false)) { quickHelp(); lsSet("roost:seenQuickHelp2", true); }
+  const first = imgs.findIndex(im => pendingOn(src, im).length);
+  if (first < 0) { ii = 0; fillSel(); return finish(); }
+  await openImage(first);
 }
 function quickHelp() {
   openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Quick check" }),
-    h("p", { style: "margin:0", text: "You'll see the real image zoomed in on one box (white corners). Decide whether it shows a bat and press a button. The next box comes up straight away." }),
+    h("p", { style: "margin:0", text: "You'll see the real image zoomed in on one box (white corners). Decide whether it shows a bat and press a button. When an image is finished the next one opens by itself; use the image menu at the top to jump around." }),
     S.ds && S.ds.guidelines ? h("div", { class: "banner info", style: "white-space:pre-wrap", text: S.ds.guidelines }) : null,
     h("div", { class: "keys" }, ...[["1 / B", "Bat"], ["2 / N", "Not a bat"], ["3 / U", "Not sure: only if you really can't tell"], ["4", "It's a bat but the box is in the wrong place: drag it, then Save fix"],
-      ["Backspace", "Undo your last answer"], ["W", "See the whole image"], ["Z", "Zoom back to the box"], ["O", "Show the other boxes"], ["C", "Contrast boost"], ["Wheel / pinch", "Zoom; drag to look around"]].flatMap(([a, b]) => [h("span", { class: "kbd", text: a }), h("span", { text: b })])),
+      ["Backspace", "Undo your last answer"], ["S", "Skip to the next image"], ["W", "See the whole image"], ["Z", "Zoom back to the box"], ["O", "Show the list's other boxes"], ["C", "Contrast boost"], ["Wheel / pinch", "Zoom; drag to look around"]].flatMap(([a, b]) => [h("span", { class: "kbd", text: a }), h("span", { text: b })])),
     h("div", { class: "row" }, h("button", { class: "btn primary", type: "button", onclick: closeModal }, "Start"))));
 }
 function handles(b) { const mx = (b.x1 + b.x2) / 2, my = (b.y1 + b.y2) / 2; return [[b.x1, b.y1, "nw"], [mx, b.y1, "n"], [b.x2, b.y1, "ne"], [b.x2, my, "e"], [b.x2, b.y2, "se"], [mx, b.y2, "s"], [b.x1, b.y2, "sw"], [b.x1, my, "w"]]; }
@@ -983,7 +1055,7 @@ async function startFindMissed() {
     h("div", { class: "qtext", text: "Look over the bright area. Tap a bat that has no box, or drag to draw one." }),
     h("div", { class: "row", style: "justify-content:center" }, h("span", { class: "small", text: "New boxes are:" }), labSeg, removeBtn, undoBtn),
     h("div", { class: "row", style: "justify-content:center" }, prevBtn, count, nextBtn),
-    h("div", { class: "hint", text: "Already marked: solid = main labels, dashed purple = drawn in Draw boxes, dashed blue = other helpers' taps. Click a box you added to select it, then drag it or its corners. Right-drag, Space-drag or two fingers move the image. Enter = next area. \"Images…\" goes to any image, also ones you've done." }));
+    h("div", { class: "hint", text: "Already marked: solid = combined labels, dashed purple = drawn in Draw boxes, dashed blue = other helpers' taps. Click a box you added to select it, then drag it or its corners. Right-drag, Space-drag or two fingers move the image. Enter = next area. \"Images…\" goes to any image, also ones you've done." }));
 
   let qi = 0, added = [], sel = -1, undoS = [], draft = null, history = [], saving = false, doneN = 0;
   W = { pic: null, panTool: false,
@@ -1219,7 +1291,7 @@ async function startChooser(im, others, opts = {}) {
     h("div", { class: "small muted", text: "How do you want to start? Your version is saved separately; nobody else's labels change." }),
     sug ? opt("Fix the model's suggestions", `${sugBat} bat${sugBat === 1 ? "" : "s"}${sugUns ? ` and ${sugUns} not-sure box${sugUns === 1 ? "" : "es"}` : ""} already drawn by the model. Delete the wrong ones, fix sizes, add any it missed.`, () => startEditor(im, { from: "model", sug }, opts)) : null,
     opt("Start blank", "Label it yourself without seeing anyone's boxes.", () => startEditor(im, { from: "blank" }, opts)),
-    refN ? opt("Correct the main labels", `${refN} bat/unsure boxes to check and fix.`, () => startEditor(im, { from: "reference" }, opts)) : null,
+    refN ? opt("Correct the combined labels", `${refN} bat/unsure boxes to check and fix.`, () => startEditor(im, { from: "reference" }, opts)) : null,
     ...others.map(l => opt(`Correct ${personName(l.profile_id)}'s labels`, "Start from their version.", () => startEditor(im, { from: l.profile_id, layerId: l.id }, opts))),
     h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
 }
@@ -1281,12 +1353,12 @@ async function startEditor(im, start, opts = {}) {
   const note = h("textarea", { rows: 2, placeholder: "Note about this image (optional)" }); note.value = (layer && layer.note) || "";
   const finishBtn = h("button", { class: "btn", type: "button" }, "Mark done");
   const doneNext = h("button", { class: "btn primary", type: "button", disabled: pos >= S.images.length - 1, title: "Mark this image done and open the next one" }, "Done · next image ›");
-  side.append(h("div", { class: "banner info small", text: opts.exitTo === openManageImages ? "Admin: you're editing a copy of the main labels. Press \"Admin: make this the main labels\" to apply it." : basedOn === "blank" ? "Your own labels, starting blank." : basedOn === "reference" ? "Your corrected copy of the main labels. The originals don't change." : String(basedOn).startsWith("model:") ? "You're fixing the model's suggestions: Bat boxes are the ones it is sure about, Not sure boxes are worth a closer look. Delete wrong boxes (D), adjust sizes, draw any bat it missed. This becomes your own version; the model's boxes stay as they were." : `Your corrected copy of ${personName(basedOn)}'s labels. Theirs don't change.` }),
+  side.append(h("div", { class: "banner info small", text: opts.exitTo === openManageImages ? "Admin: you're editing a copy of the combined labels. Press \"Admin: make this the combined labels\" to apply it." : basedOn === "blank" ? "Your own labels, starting blank." : basedOn === "reference" ? "Your corrected copy of the combined labels. The originals don't change." : String(basedOn).startsWith("model:") ? "You're fixing the model's suggestions: Bat boxes are the ones it is sure about, Not sure boxes are worth a closer look. Delete wrong boxes (D), adjust sizes, draw any bat it missed. This becomes your own version; the model's boxes stay as they were." : `Your corrected copy of ${personName(basedOn)}'s labels. Theirs don't change.` }),
     h("div", { class: "eyebrow", text: "Class to draw" }), labelBox,
     h("div", { class: "row" }, h("div", { class: "eyebrow", text: "Boxes" }), h("span", { class: "spacer" }), counts), list,
     h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => undo() }, "Undo"), h("button", { class: "btn sm", type: "button", onclick: () => redo() }, "Redo"), h("button", { class: "btn sm danger", type: "button", onclick: () => del() }, "Delete")),
     note, h("div", { class: "row" }, doneNext, finishBtn,
-      S.me.is_admin ? h("button", { class: "btn sm", type: "button", onclick: () => makeReference() }, "Admin: make this the main labels") : null),
+      S.me.is_admin ? h("button", { class: "btn sm", type: "button", onclick: () => makeReference() }, "Admin: make this the combined labels") : null),
     h("div", { class: "small muted", text: "Drag on the image to draw. Click a box to select it; drag it or its corners to adjust. B / A / N change the class. D deletes. Right-drag or Space-drag pans. [ and ] go to the previous / next image. Everything saves automatically." }));
   ui.foot.hidden = true;
   const renderLabels = () => labelBox.replaceChildren(...labs.map((l, i) => h("button", { class: "labelbtn", type: "button", "aria-pressed": String(curLabel === l.key), onclick: () => setLabel(l.key) },
@@ -1324,7 +1396,7 @@ async function startEditor(im, start, opts = {}) {
   doneNext.onclick = doneNextTop.onclick = async () => { status = "COMPLETE"; dirty = true; go(1); };
   async function makeReference() {
     if (!S.me.is_admin) return;
-    if (!(await confirmModal({ title: "Replace the main labels of this image?", body: "Your version becomes the main labels for " + im.filename + ". The current main labels are kept in History and can be restored.", confirmLabel: "Replace" }))) return;
+    if (!(await confirmModal({ title: "Replace the combined labels of this image?", body: "Your version becomes the combined labels for " + im.filename + ". The current combined labels are kept in History and can be restored.", confirmLabel: "Replace" }))) return;
     await save();
     const ref = refBoxes(im);
     const next = boxes.map(b => {
@@ -1336,7 +1408,7 @@ async function startEditor(im, start, opts = {}) {
     });
     // Non-bat regions are hidden in the editor, so keep the existing ones unless this version contains them
     const keepNeg = ref.filter(b => !isCheckable(b) && !boxes.some(x => x.src === b.id));
-    if (await writeReference(im, next.concat(keepNeg), "from editor")) toast("Main labels updated (previous version archived)");
+    if (await writeReference(im, next.concat(keepNeg), "from editor")) toast("Combined labels updated (previous version archived)");
   }
   panBtn.onclick = () => { W.panTool = !W.panTool; panBtn.setAttribute("aria-pressed", String(W.panTool)); };
   fitBtn.onclick = () => viewFit(W.pic.bmp.width, W.pic.bmp.height, true);
@@ -1432,7 +1504,7 @@ async function openResults() {
   finds.sort((a, b) => b.n - a.n);
   const main = $("#main"); main.replaceChildren(); document.body.classList.remove("working");
   const page = h("div", { class: "page" }); main.append(page);
-  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Results · " + S.ds.name }), labelsOwner() ? h("span", { class: "chip", text: "main labels by " + labelsOwner() }) : null, h("span", { class: "spacer" }), h("button", { class: "btn sm", type: "button", onclick: () => openStats() }, "Activity & stats")));
+  page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Results · " + S.ds.name }), labelsOwner() ? h("span", { class: "chip", text: "combined labels by " + labelsOwner() }) : null, h("span", { class: "spacer" }), h("button", { class: "btn sm", type: "button", onclick: () => openStats() }, "Activity & stats")));
   const total = Object.values(groups).reduce((n, g) => n + g.length, 0);
   const stat = (n, label, cls) => h("div", { class: "panel", style: "gap:2px" }, h("div", { class: "mono", style: "font-size:24px;font-weight:600", text: n }), h("div", { class: "small " + (cls || "muted"), text: label }));
   page.append(h("div", { class: "cards", style: "grid-template-columns:repeat(auto-fill,minmax(150px,1fr))" },
@@ -1449,22 +1521,22 @@ async function openResults() {
   for (const p of prog || []) tb.append(h("tr", null, h("td", { text: p.name }), h("td", { class: "num", text: p.votes }), h("td", { class: "num", text: p.areas }), h("td", { class: "num", text: p.layers }), h("td", { text: p.last_active ? new Date(p.last_active).toLocaleString() : "—" })));
   page.append(h("div", { class: "panel" }, h("strong", { text: "People" }), (prog || []).length ? h("div", { class: "table-wrap" }, tbl) : h("div", { class: "muted", text: "Nobody has answered yet. Share the link and the team code." })));
   page.append(h("div", { class: "panel" }, h("strong", { text: "Combine everyone's work" }),
-    h("div", { class: "small muted", text: "Builds one best set of labels from your main labels, everyone's drawn versions, Quick check answers and missed-bat taps, weighting each person by how often they agree with the group. Preview it, download it, or make it the main labels." }),
+    h("div", { class: "small muted", text: "Builds one best set of labels from your combined labels, everyone's drawn versions, Quick check answers and missed-bat taps, weighting each person by how often they agree with the group. Preview it, download it, or make it the combined labels." }),
     h("div", { class: "row" }, h("button", { class: "btn primary sm", type: "button", onclick: () => openConsensus() }, "Combine and preview"))));
   renderDownloads(page);
 }
 // ================================================================== ADMIN: combine everyone's work (consensus)
-// Every "source" (the main labels, each person's drawn version, each Quick check answer, each missed-bat tap)
+// Every "source" (the combined labels, each person's drawn version, each Quick check answer, each missed-bat tap)
 // votes on every place where somebody drew a bat / not-sure box. Boxes from different sources that cover the
 // same bat (centre within 7 px, or centre inside the other box + 5 px) are grouped. Sources that looked at a
 // place but did NOT box it vote "not a bat". Votes are weighted by each source's reliability: how often it agreed
 // with the group (2 rounds, Laplace-smoothed). Each group gets the label with the largest weighted vote;
 // confidence = that share of the weighted vote. The box is the weighted median of the boxes drawn for it.
 const MAIN = "__main__";
-const mainName = who => who === MAIN ? "main labels" : who === S.ds.labels_by ? personName(who) + " (main labels + own work)" : personName(who);
+const mainName = who => who === MAIN ? "combined labels" : who === S.ds.labels_by ? personName(who) + " (combined labels + own work)" : personName(who);
 const labelsOwner = () => S.ds && S.ds.labels_by ? personName(S.ds.labels_by) : null;
 function computeConsensus(act, opt = {}) {
-  const useMain = opt.useMain !== false, OWNER = S.ds.labels_by || MAIN;   // the main labels vote as the person they belong to
+  const useMain = opt.useMain !== false, OWNER = S.ds.labels_by || MAIN;   // the combined labels vote as the person they belong to
   const layersByImg = new Map(); for (const l of act.layers) { if (!layersByImg.has(l.image_id)) layersByImg.set(l.image_id, []); layersByImg.get(l.image_id).push(l); }
   const votesByBox = new Map(); for (const v of act.votes) { const k = v.image_id + "|" + (v.target || "ref") + "|" + v.box_id; if (!votesByBox.has(k)) votesByBox.set(k, []); votesByBox.get(k).push(v); }
   const checksByImg = new Map(); for (const c of act.checks) { if (!checksByImg.has(c.image_id)) checksByImg.set(c.image_id, []); checksByImg.get(c.image_id).push(c); }
@@ -1481,20 +1553,23 @@ function computeConsensus(act, opt = {}) {
       return best;
     };
     for (const b of ref) { const c = add(MAIN, b.label, b); c.refIds.add(b.id); }
-    // model boxes people answered about in Quick check (the model itself never votes)
+    // boxes from the other lists (the model's suggestions, people's drawn versions) that someone answered about in
+    // Quick check: they join the place they cover; only the answers vote, never the list itself
+    const qAdd = (key, b) => { if (!votesByBox.has(key) || !isCheckable(b)) return; const c = add("M:" + key, b.label, b); (c.qKeys = c.qKeys || []).push(key); };
     const pr = S.preds && S.preds.get(im.id);
-    if (pr) for (const b of pr.boxes) { const key = im.id + "|" + pr.target + "|" + b.id; if (!votesByBox.has(key)) continue; const c = add("M:" + b.id, b.label, b); (c.modelKeys = c.modelKeys || []).push(key); }
+    if (pr) for (const b of pr.boxes) qAdd(im.id + "|" + pr.target + "|" + b.id, b);
+    for (const l of lays) for (const b of l.boxes || []) qAdd(im.id + "|layer:" + l.id + "|" + b.id, b);
     for (const l of lays) for (const b of l.boxes || []) if (isCheckable(b)) add("L:" + l.profile_id, b.label, b);
     for (const ch of checks) for (const b of ch.added || []) add("F:" + ch.profile_id, b.label, b);
     for (const c of cl) {
       // a place only the model marked counts once it has had all its Quick check answers (not on one person's say-so)
-      if (c.members.every(m => m.src.startsWith("M:")) && c.modelKeys.reduce((n, k) => n + votesByBox.get(k).length, 0) < votesNeeded()) continue;
+      if (c.members.every(m => m.src.startsWith("M:")) && c.qKeys.reduce((n, k) => n + votesByBox.get(k).length, 0) < votesNeeded()) continue;
       const ballots = new Map();   // person-level source -> {label, box}
       const put = (who, label, box) => { if (!ballots.has(who)) ballots.set(who, { label, box }); };
-      // a person's own drawing / tap counts before the main labels they own (their newer, deliberate answer)
+      // a person's own drawing / tap counts before the combined labels they own (their newer, deliberate answer)
       for (const m of c.members.slice().sort((x, y) => (x.src === MAIN) - (y.src === MAIN))) { if ((m.src === MAIN && !useMain) || m.src.startsWith("M:")) continue; const who = m.src === MAIN ? OWNER : m.src.slice(2); put(who, m.label, m.box); }
-      // quick check answers on the main-label box(es) in this group
-      for (const key of [...[...c.refIds].map(id => im.id + "|ref|" + id), ...(c.modelKeys || [])]) for (const v of votesByBox.get(key) || []) {
+      // quick check answers on the combined-label box(es) in this group
+      for (const key of [...[...c.refIds].map(id => im.id + "|ref|" + id), ...(c.qKeys || [])]) for (const v of votesByBox.get(key) || []) {
         const lab = v.answer === "not_bat" ? "NOT" : v.answer === "unsure" ? "AMBIGUOUS" : "BAT";
         const box = v.answer === "off" && v.fixed_box ? v.fixed_box : null;
         if (ballots.has(v.profile_id)) { const b = ballots.get(v.profile_id); if (!b.box && box) b.box = box; } else ballots.set(v.profile_id, { label: lab, box });
@@ -1548,7 +1623,7 @@ function consensusRows(cons) {
   const rows = [];
   for (const im of S.images) {
     const imageId = im.image_key || stem(im.filename), cnt = {};
-    const all = (cons.byImage.get(im.id) || []).concat(refBoxes(im).filter(b => !isCheckable(b)).map(b => Object.assign({}, b, { conf: "", support: ["main labels (non-bat region)"], voters: "" })));
+    const all = (cons.byImage.get(im.id) || []).concat(refBoxes(im).filter(b => !isCheckable(b)).map(b => Object.assign({}, b, { conf: "", support: ["combined labels (non-bat region)"], voters: "" })));
     for (const b of all) { let id = b.aid || b.id; if (!id || /^(n_|f_)/.test(id)) { cnt[b.label] = (cnt[b.label] || 0) + 1; id = `${imageId}_${b.label}_m${String(cnt[b.label]).padStart(3, "0")}`; }
       rows.push({ image_id: imageId, filename: im.filename, annotation_id: id, bat_id: b.label === "BAT" ? id : "", label: b.label, class_label: b.label, visibility: b.label,
         x_center: b.xc !== undefined ? b.xc : (b.x1 + b.x2) / 2, y_center: b.yc !== undefined ? b.yc : (b.y1 + b.y2) / 2, bbox_x1: b.x1, bbox_y1: b.y1, bbox_x2: b.x2, bbox_y2: b.y2, bbox_width: b.x2 - b.x1, bbox_height: b.y2 - b.y1,
@@ -1565,20 +1640,20 @@ async function openConsensus() {
   const page = h("div", { class: "page" }); main.append(page);
   page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => openResults() }, "← Results"), h("h2", { text: "Combined labels · " + S.ds.name })));
   page.append(h("div", { class: "panel small" }, h("strong", { text: "How it works" }),
-    h("div", { text: "Every place where anyone marked a bat is checked against everyone who looked there: your main labels, each person's drawn version, each Quick check answer and each missed-bat tap. Looking at a place and not boxing it counts as \"not a bat\". Each person's vote counts more if they usually agree with the group. A place becomes Bat or Not sure if that wins the weighted vote; the box is the weighted middle of the boxes people drew. Non-bat regions from your main labels are kept as they are." })));
+    h("div", { text: "Every place where anyone marked a bat is checked against everyone who looked there: your combined labels, each person's drawn version, each Quick check answer and each missed-bat tap. Looking at a place and not boxing it counts as \"not a bat\". Each person's vote counts more if they usually agree with the group. A place becomes Bat or Not sure if that wins the weighted vote; the box is the weighted middle of the boxes people drew. Non-bat regions from your combined labels are kept as they are." })));
   const cb = h("input", { type: "checkbox", id: "consMain" }); cb.checked = useMain;
   cb.onchange = () => { lsSet("roost:consUseMain", cb.checked); openConsensus(); };
   const s = cons.summary;
   const tile = (n, label) => h("div", { class: "panel", style: "gap:2px" }, h("div", { class: "mono", style: "font-size:22px;font-weight:600", text: n }), h("div", { class: "small muted", text: label }));
-  page.append(h("label", { class: "row small", for: "consMain" }, cb, `Count the main labels${labelsOwner() ? " (by " + labelsOwner() + ")" : ""} as one of the votes (untick to combine only the helpers' work)`));
+  page.append(h("label", { class: "row small", for: "consMain" }, cb, `Count the combined labels${labelsOwner() ? " (by " + labelsOwner() + ")" : ""} as one of the votes (untick to combine only the helpers' work)`));
   page.append(h("div", { class: "cards", style: "grid-template-columns:repeat(auto-fill,minmax(150px,1fr))" },
-    tile(s.total, "bat / not-sure boxes in the combined labels"), tile(s.kept, "same as main labels"), tile(s.relabelled, "class changed"), tile(s.added, "new boxes (not in main labels)"), tile(s.removed, "main-label boxes voted out"), tile(s.low, "low confidence (< 60%)"), tile(s.unchecked, "kept as is: nobody has looked at them yet")));
+    tile(s.total, "bat / not-sure boxes in the combined labels"), tile(s.kept, "same as combined labels"), tile(s.relabelled, "class changed"), tile(s.added, "new boxes (not in combined labels)"), tile(s.removed, "combined-label boxes voted out"), tile(s.low, "low confidence (< 60%)"), tile(s.unchecked, "kept as is: nobody has looked at them yet")));
   const rows = consensusRows(cons), base = `${S.ds.name.replace(/[^A-Za-z0-9]+/g, "-")}_combined_${stamp()}`;
   page.append(h("div", { class: "panel" }, h("strong", { text: "Download or use" }),
     h("div", { class: "row" },
       h("button", { class: "btn primary sm", type: "button", onclick: () => download(base + ".csv", toCsv(rows, CSV_FIELDS.concat(["support", "voters"])), "text/csv") }, "Download combined labels (CSV)"),
       h("button", { class: "btn sm", type: "button", onclick: () => download(base + ".json", JSON.stringify(consensusBundle(cons), null, 1), "application/json") }, "Download (desktop JSON bundle)"),
-      h("button", { class: "btn sm", type: "button", onclick: () => applyConsensus(cons) }, "Make these the main labels…")),
+      h("button", { class: "btn sm", type: "button", onclick: () => applyConsensus(cons) }, "Make these the combined labels…")),
     h("div", { class: "small muted", text: "CSV has your usual columns plus confidence (share of the weighted vote), support (who voted for it) and voters. The JSON bundle unpacks with unpack_export.py." })));
   const rt = h("tbody"); for (const r of cons.reliability) rt.append(h("tr", null, h("td", { text: r.who }), h("td", { class: "num", text: (r.weight * 100).toFixed(0) + "%" }), h("td", { class: "num", text: r.ballots })));
   page.append(h("div", { class: "panel" }, h("strong", { text: "How much each source agrees with the group" }),
@@ -1587,7 +1662,7 @@ async function openConsensus() {
   const it = h("tbody");
   for (const im of S.images) { const l = cons.byImage.get(im.id) || [], ref = refBoxes(im).filter(isCheckable);
     it.append(h("tr", null, h("td", { text: im.filename }), h("td", { class: "num", text: ref.length }), h("td", { class: "num", text: l.length }), h("td", { class: "num", text: l.filter(b => b.label === "BAT").length }), h("td", { class: "num", text: l.filter(b => b.label === "AMBIGUOUS").length }), h("td", { class: "num", text: l.filter(b => b.conf !== null && b.conf < 0.6).length }))); }
-  page.append(h("div", { class: "panel" }, h("strong", { text: "Per image" }), h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Image", "Main labels (bat+not sure)", "Combined", "Bat", "Not sure", "Low confidence"].map(t => h("th", { text: t })))), it))));
+  page.append(h("div", { class: "panel" }, h("strong", { text: "Per image" }), h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Image", "Combined labels (bat+not sure)", "Combined", "Bat", "Not sure", "Low confidence"].map(t => h("th", { text: t })))), it))));
 }
 function consensusBundle(cons) {
   const images = S.images.map(im => { const imageId = im.image_key || stem(im.filename), cnt = {};
@@ -1597,13 +1672,13 @@ function consensusBundle(cons) {
         return { annotation_id: id, label: b.label, class_label: b.label, x_center: b.xc !== undefined ? b.xc : (b.x1 + b.x2) / 2, y_center: b.yc !== undefined ? b.yc : (b.y1 + b.y2) / 2, bbox_x1: b.x1, bbox_y1: b.y1, bbox_x2: b.x2, bbox_y2: b.y2, confidence: typeof b.conf === "number" ? +b.conf.toFixed(3) : "HIGH", notes: typeof b.conf === "number" ? "consensus" : (b.notes || "manual_box") }; }) }; });
   return { kind: "roost-reference-export", dataset: S.ds.name, exported_at: new Date().toISOString(), source: "combined labels", images };
 }
-// combined boxes -> main-label boxes for one image (non-bat regions of the main labels are kept)
+// combined boxes -> combined-label boxes for one image (non-bat regions of the combined labels are kept)
 function consensusToRef(cons, im) {
   return (cons.byImage.get(im.id) || []).map(b => { const o = { id: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2, conf: "HIGH", notes: b.notes && b.dec ? b.notes : "consensus" };
     for (const k of ["aid", "xc", "yc", "dec", "by"]) if (b[k] !== undefined) o[k] = b[k]; return o; }).concat(refBoxes(im).filter(b => !isCheckable(b)));
 }
 const sameBoxes = (a, b) => { const key = l => JSON.stringify(l.map(x => [x.id, x.label, +(+x.x1).toFixed(2), +(+x.y1).toFixed(2), +(+x.x2).toFixed(2), +(+x.y2).toFixed(2)]).sort()); return key(a) === key(b); };
-// Datasets set to "automatic main labels": rebuild the main labels from everyone's work (only images that changed).
+// Datasets set to "automatic combined labels": rebuild the combined labels from everyone's work (only images that changed).
 async function autoUpdateLabels(ds) {
   S.ds = ds; dsCache.delete(ds.id);
   S.images = await fetchImages(ds, true); S.imgById = new Map(S.images.map(i => [i.id, i]));
@@ -1615,12 +1690,12 @@ async function autoUpdateLabels(ds) {
   return n;
 }
 async function applyConsensus(cons) {
-  if (!(await confirmModal({ title: "Replace the main labels with the combined labels?", body: `This updates the main labels of all ${S.images.length} images (bat and not-sure boxes; non-bat regions stay). Every image's current labels are kept in Manage images → History, so you can restore them.`, confirmLabel: "Replace main labels", typeToConfirm: "replace" }))) return;
-  setLoadingPage("Updating main labels…"); let n = 0;
+  if (!(await confirmModal({ title: "Rebuild the combined labels from everyone's work now?", body: `This updates the combined labels of all ${S.images.length} images (bat and not-sure boxes; non-bat regions stay). Every image's current labels are kept in Manage images → History, so you can restore them.`, confirmLabel: "Replace combined labels", typeToConfirm: "replace" }))) return;
+  setLoadingPage("Updating combined labels…"); let n = 0;
   for (const im of S.images) {
     if (await writeReference(im, consensusToRef(cons, im), "combined labels")) n++;
   }
-  toast(`Main labels updated on ${n} images`); await loadDataset(S.ds); openResults();
+  toast(`Combined labels updated on ${n} images`); await loadDataset(S.ds); openResults();
 }
 
 // ================================================================== ADMIN: download centre
@@ -1630,7 +1705,7 @@ function renderDownloads(page) {
   const mk = (label, fn, primary) => { const b = h("button", { class: "btn sm" + (primary ? " primary" : ""), type: "button" }, label); b.onclick = () => busy(b, fn); return b; };
   const fname = part => `${S.ds.name.replace(/[^A-Za-z0-9]+/g, "-")}_${who.value ? personName(who.value).replace(/[^A-Za-z0-9]+/g, "-") : "everyone"}_${part}_${stamp()}`;
   page.append(h("div", { class: "panel" }, h("strong", { text: "Downloads" }),
-    h("div", { class: "row" }, mk("Main labels (JSON + CSV)", async () => exportReference(), true), mk("Combined labels…", async () => openConsensus())),
+    h("div", { class: "row" }, mk("Combined labels (JSON + CSV)", async () => exportReference(), true), mk("Combined labels…", async () => openConsensus())),
     h("label", { class: "field" }, h("span", { text: "Whose work" }), who),
     h("div", { class: "row" },
       mk("Drawn boxes (CSV)", async () => { const act = await loadActivity(); const rows = drawnRows(act, who.value); if (!rows.length) return toast("No drawn boxes for that choice"); download(fname("drawn_boxes") + ".csv", toCsv(rows, CSV_FIELDS.concat(["person", "status", "started_from", "note"])), "text/csv"); }),
@@ -1639,7 +1714,7 @@ function renderDownloads(page) {
       mk("Missed-bat areas & taps (CSV)", async () => { const act = await loadActivity(); const rows = areaRows(act, who.value); if (!rows.length) return toast("Nothing for that choice"); download(fname("missed_bats") + ".csv", toCsv(rows, Object.keys(rows[0])), "text/csv"); }),
       modelFor() ? mk("Model suggestions (CSV)", async () => { const m = modelFor(); const ps = await fetchAll(() => sb.from("predictions").select("image_id,boxes,status,images!inner(dataset_id)").eq("model_id", m.id).eq("images.dataset_id", S.ds.id).order("id")); const rows = modelRows(ps, m); if (!rows.length) return toast("No model suggestions yet"); download(`${S.ds.name.replace(/[^A-Za-z0-9]+/g, "-")}_model_suggestions_${stamp()}.csv`, toCsv(rows, CSV_FIELDS.concat(["score", "model"])), "text/csv"); }) : null,
       mk("Everything, raw (JSON)", async () => { const act = await loadActivity(); download(fname("raw_backup") + ".json", JSON.stringify(rawBackup(act, who.value), null, 1), "application/json"); })),
-    h("div", { class: "small muted", text: "Drawn boxes use your desktop tool's columns plus person, status, where they started from and their note. The desktop JSON bundle unpacks with code/collab_annotator/unpack_export.py into one folder per person. \"Everything, raw\" is a full backup of the main labels and all work for this dataset." })));
+    h("div", { class: "small muted", text: "Drawn boxes use your desktop tool's columns plus person, status, where they started from and their note. The desktop JSON bundle unpacks with code/collab_annotator/unpack_export.py into one folder per person. \"Everything, raw\" is a full backup of the combined labels and all work for this dataset." })));
 }
 function drawnRows(act, pid) {
   const rows = [];
@@ -1666,7 +1741,7 @@ function drawnBundle(act, pid) {
 }
 function answerRows(act, pid) {
   return act.votes.filter(v => !pid || v.profile_id === pid).map(v => { const im = S.imgById.get(v.image_id) || {}; const b = voteBox(v) || {};
-    return { filename: im.filename, box_id: b.aid || v.box_id, main_label: b.model ? "(model's " + labelOf(b.label).name + " box)" : b.label || "(removed)", person: personName(v.profile_id), answer: v.answer,
+    return { filename: im.filename, box_id: b.aid || v.box_id, main_label: b.from ? "(" + voteBoxLabel(v) + ")" : b.label || "(removed)", person: personName(v.profile_id), answer: v.answer,
       box_x1: b.x1 ?? "", box_y1: b.y1 ?? "", box_x2: b.x2 ?? "", box_y2: b.y2 ?? "",
       fixed_box: v.fixed_box ? [v.fixed_box.x1, v.fixed_box.y1, v.fixed_box.x2, v.fixed_box.y2].map(n => n.toFixed(2)).join(" ") : "", answered_at: v.created_at }; });
 }
@@ -1764,7 +1839,7 @@ async function openStats() {
       ...["quick_answers", "bat", "not_a_bat", "not_sure", "box_off", "agrees_with_main_labels_pct", "agrees_with_other_helpers_pct", "median_seconds_per_answer", "areas_looked_at", "missed_bats_added", "images_drawn", "images_drawn_done", "boxes_drawn"].map(k => h("td", { class: "num", text: r[k] })),
       h("td", { class: "small", text: r.last_active }))); });
   page.append(h("div", { class: "panel" }, h("div", { class: "row" }, h("strong", { text: "People" }), h("span", { class: "spacer" }), st.people.length ? csvBtn("people", pRows) : null),
-    h("div", { class: "small muted", text: "Agreement with main labels = share of their Quick check answers that match the current main label (useful to spot careless or confused helpers). Agreement with other helpers = how often they gave the same answer as others on the same box. Click a name for their work per image." }),
+    h("div", { class: "small muted", text: "Agreement with combined labels = share of their Quick check answers that match the current combined label (useful to spot careless or confused helpers). Agreement with other helpers = how often they gave the same answer as others on the same box. Click a name for their work per image." }),
     st.people.length ? h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Person", "Answers", "Bat", "Not bat", "Not sure", "Box off", "% = main", "% = others", "s / answer", "Areas", "Bats added", "Drawn", "Done", "Boxes drawn", "Last active"].map(t => h("th", { text: t })))), pt))
       : h("div", { class: "muted", text: "No work yet." })));
   // images
@@ -1772,7 +1847,7 @@ async function openStats() {
     disputed: x.disputed, decided: x.decided, areas: x.areaN, areas_looked_at: x.areaSeen, areas_pct: fmt(x.areaPct), area_checks: x.areaChecks, missed_bat_taps: x.taps, drawn_versions: x.drawn, drawn_done: x.drawnDone, label_version: x.version }));
   const it = h("tbody"); iRows.forEach(r => it.append(h("tr", null, h("td", { text: r.image }), ...Object.keys(r).slice(1).map(k => h("td", { class: "num", text: r[k] })))));
   page.append(h("div", { class: "panel" }, h("div", { class: "row" }, h("strong", { text: "Images" }), h("span", { class: "spacer" }), csvBtn("images", iRows)),
-    h("div", { class: "small muted", text: "Per image: main-label counts, how many of its bat/not-sure boxes have enough answers, disputed and decided boxes, how many of its areas were looked at in Find missed bats, taps, and drawn versions." }),
+    h("div", { class: "small muted", text: "Per image: combined-label counts, how many of its bat/not-sure boxes have enough answers, disputed and decided boxes, how many of its areas were looked at in Find missed bats, taps, and drawn versions." }),
     h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Image", "Bat", "Not sure", "Non-bat", "To check", "Checked", "%", "Answers", "Disputed", "Decided", "Areas", "Looked at", "%", "Area checks", "Taps", "Drawn", "Done", "Version"].map(t => h("th", { text: t })))), it))));
   // days
   if (st.days.length) {
@@ -1790,13 +1865,13 @@ function personDetail(p, st) {
       h("td", { class: "num", text: x.areas }), h("td", { class: "num", text: x.finds }),
       h("td", { text: x.drawn ? `${(x.drawn.boxes || []).length} boxes · ${x.drawn.status === "COMPLETE" ? "done" : "in progress"} · from ${startedFrom(x.drawn.based_on)}` : "—" })); });
   openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: personName(p.id) + " · " + S.ds.name }),
-    h("div", { class: "small", text: `${p.votes} quick answers (${p.bat} bat, ${p.not_bat} not a bat, ${p.unsure} not sure, ${p.off} box off) · ${p.agreeRefPct ?? "—"}% match the main labels · ${p.agreePeerPct ?? "—"}% match other helpers · median ${p.secPerAnswer == null ? "—" : p.secPerAnswer.toFixed(1) + " s"} per answer · ${p.areas} areas, ${p.finds} bats added · ${p.drawn} images drawn (${p.drawnDone} done). First active ${p.first ? p.first.toLocaleString() : "—"}, last ${p.last ? p.last.toLocaleString() : "—"}.` }),
+    h("div", { class: "small", text: `${p.votes} quick answers (${p.bat} bat, ${p.not_bat} not a bat, ${p.unsure} not sure, ${p.off} box off) · ${p.agreeRefPct ?? "—"}% match the combined labels · ${p.agreePeerPct ?? "—"}% match other helpers · median ${p.secPerAnswer == null ? "—" : p.secPerAnswer.toFixed(1) + " s"} per answer · ${p.areas} areas, ${p.finds} bats added · ${p.drawn} images drawn (${p.drawnDone} done). First active ${p.first ? p.first.toLocaleString() : "—"}, last ${p.last ? p.last.toLocaleString() : "—"}.` }),
     rows.length ? h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Image", "Answers", "% = main", "Areas", "Bats added", "Drawn version"].map(t => h("th", { text: t })))), h("tbody", null, ...rows))) : h("div", { class: "muted", text: "No work on this dataset." }),
     h("div", { class: "row" }, h("button", { class: "btn", type: "button", onclick: closeModal }, "Close"))));
 }
 
 async function acceptAllSuggested(list) {
-  if (!(await confirmModal({ title: `Apply all ${list.length} suggested changes?`, body: `This changes ${list.length} boxes in the main labels (some may be removed). Each image's previous labels are kept in Manage images → History.`, confirmLabel: "Apply all" }))) return;
+  if (!(await confirmModal({ title: `Apply all ${list.length} suggested changes?`, body: `This changes ${list.length} boxes in the combined labels (some may be removed). Each image's previous labels are kept in Manage images → History.`, confirmLabel: "Apply all" }))) return;
   const byImg = new Map(); for (const it of list) { if (!byImg.has(it.img.id)) byImg.set(it.img.id, []); byImg.get(it.img.id).push(it); }
   let n = 0;
   for (const [, items] of byImg) { const im = items[0].img; let boxes = refBoxes(im).map(b => Object.assign({}, b));
@@ -1844,9 +1919,7 @@ async function startDecide(kind, items) {
     if (!it) { W.pic = null; requestDraw(); info.textContent = "All done here."; sub.textContent = ""; btns.replaceChildren(h("button", { class: "btn primary", type: "button", onclick: async () => { await loadSummary(); openResults(); } }, "Back to results")); return; }
     if (W.picId !== it.img.id) { setMsg("Loading…"); try { W.pic = await getImage(it.img); W.picId = it.img.id; } catch (e) { setMsg(errText(e)); return; } setMsg(""); }
     fixes = [];
-    if (it.r && it.r.off) { const { data } = await sb.from("votes").select("target,box_id,fixed_box").eq("image_id", it.img.id).eq("answer", "off");
-      const keys = new Set([it.img.id + "|ref|" + it.box.id, ...(modelCover(it.img).byRef.get(it.box.id) || [])]);
-      fixes = (data || []).filter(v => keys.has(it.img.id + "|" + v.target + "|" + v.box_id)).map(v => v.fixed_box).filter(Boolean); }
+    if (it.r && it.r.off) { const r = placeSummary(it.img, it.box); fixes = r ? r.votes.filter(v => v.answer === "off" && v.fixed_box).map(v => v.fixed_box) : []; }
     viewBox(it.box, W.pic.bmp.width, W.pic.bmp.height, true); requestDraw();
     const mk = (cls, label, action, extra) => h("button", { class: "ans " + cls, type: "button", onclick: () => { fixBoxToo = !!extra; apply(it, action); } }, label);
     if (kind === "finds") {
@@ -1909,7 +1982,7 @@ function datasetModal(ds) {
   const predNote = h("div", { class: "small muted" });
   const qm = h("input", { type: "checkbox", id: "dsQuickModel" }); qm.checked = isNew ? true : ds.quick_model !== false;
   const syncPred = () => { const m = modelFor({ image_type: itype.value }); pred.disabled = !m; qm.disabled = !m;
-    predNote.textContent = m ? `${m.name} draws suggested boxes on every image as it is added (the model helper runs it on your laptop). People can then fix them in Draw boxes. Suggestions never become main labels on their own.` : `There is no model for ${typeLower(itype.value)} images yet, so nothing is suggested. Add one in the model helper's models folder (see Models).`; };
+    predNote.textContent = m ? `${m.name} draws suggested boxes on every image as it is added (the model helper runs it on your laptop). People can then fix them in Draw boxes. Suggestions never become combined labels on their own.` : `There is no model for ${typeLower(itype.value)} images yet, so nothing is suggested. Add one in the model helper's models folder (see Models).`; };
   itype.onchange = syncPred; syncPred();
   const owner = h("select", { id: "dsOwner" }, h("option", { value: "", text: "Nobody in particular" }), ...[...S.people.values()].sort((a, b) => a.name.localeCompare(b.name)).map(p => h("option", { value: p.id, text: p.name })));
   owner.value = ds.labels_by || (isNew ? S.me.id : "");
@@ -1919,14 +1992,14 @@ function datasetModal(ds) {
     h("label", { class: "field" }, h("span", { text: "Guidelines shown to helpers" }), guide),
     h("label", { class: "field" }, h("span", { text: "Image type" }), itype),
     h("label", { class: "row", for: "dsPred" }, pred, h("span", null, h("strong", { text: "Get model suggestions" }), predNote)),
-    h("label", { class: "row", for: "dsQuickModel" }, qm, h("span", null, h("strong", { text: "Ask about the model's boxes in Quick check" }), h("div", { class: "small muted", text: "People answer Bat / Not a bat / Not sure for each box the model suggested, on images whose main labels aren't finished (boxes the main labels already have are asked once, not twice). With automatic main labels on, boxes people confirm become main labels." }))),
+    h("label", { class: "row", for: "dsQuickModel" }, qm, h("span", null, h("strong", { text: "Offer the model's suggestions in Quick check" }), h("div", { class: "small muted", text: "People can pick \"The model's suggestions\" in Quick check and answer Bat / Not a bat / Not sure for each box the model drew. With automatic combined labels on, boxes people confirm become combined labels." }))),
     h("label", { class: "field" }, h("span", { text: "How many people should check each box in Quick check" }), votes),
-    h("label", { class: "field" }, h("span", { text: "Whose labels are the main labels" }), owner, h("span", { class: "small muted", style: "font-weight:400", text: "Shown as the author in Results, and their vote in Combine everyone's work." })),
-    h("label", { class: "row", for: "dsAuto" }, auto, h("span", null, h("strong", { text: "Build the main labels automatically from everyone's work" }), h("div", { class: "small muted", text: "Everyone's drawn boxes, taps and Quick check answers are combined into the main labels, updated whenever an admin opens the app. Your decisions in Results are kept. Switch off to manage the main labels yourself (for example after importing labels)." }))),
+    h("label", { class: "field" }, h("span", { text: "Whose labels the combined labels started from" }), owner, h("span", { class: "small muted", style: "font-weight:400", text: "Shown as the author in Results, and their vote in Combine everyone's work." })),
+    h("label", { class: "row", for: "dsAuto" }, auto, h("span", null, h("strong", { text: "Build the combined labels automatically from everyone's work" }), h("div", { class: "small muted", text: "Everyone's drawn boxes, taps and Quick check answers are put together into the combined labels, updated whenever an admin opens the app. Your decisions in Results are kept. Switch off to manage the combined labels yourself (for example after importing labels)." }))),
     h("label", { class: "row", for: "dsHidden" }, hidden, h("span", null, h("strong", { text: "Hide from helpers" }), h("div", { class: "small muted", text: "Only admins see a hidden dataset. Use it while you set a dataset up, or to close it when you're done." }))),
     err, h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
   if (!isNew) form.append(h("div", { class: "panel", style: "border-color:var(--bad)" }, h("strong", { text: "Danger zone" }),
-    h("div", { class: "small muted", text: "Deleting removes the images, the main labels and everyone's answers for this dataset. Download the main labels first (Results → Export)." }),
+    h("div", { class: "small muted", text: "Deleting removes the images, the combined labels and everyone's answers for this dataset. Download the combined labels first (Results → Export)." }),
     h("div", { class: "row" }, h("button", { class: "btn danger", type: "button", onclick: () => deleteDataset(ds) }, "Delete this dataset…"))));
   form.addEventListener("submit", async e => { e.preventDefault(); err.textContent = "";
     if (!name.value.trim()) { err.textContent = "Give it a name."; return; } go.disabled = true;
@@ -1940,7 +2013,7 @@ async function deleteDataset(ds) {
   closeModal();
   let imgs; try { imgs = await fetchAll(() => sb.from("images").select("storage_path").eq("dataset_id", ds.id).order("id")); } catch (error) { toast(errText(error)); return; }
   const ok = await confirmModal({ title: `Delete "${ds.name}"?`, danger: true, confirmLabel: "Delete forever", typeToConfirm: ds.name,
-    body: `This permanently deletes ${imgs.length} images, their main labels, the label history and every helper's answers for this dataset. It can't be undone.` });
+    body: `This permanently deletes ${imgs.length} images, their combined labels, the label history and every helper's answers for this dataset. It can't be undone.` });
   if (!ok) return;
   setLoadingPage("Deleting…");
   const paths = imgs.map(i => i.storage_path);
@@ -1960,7 +2033,7 @@ async function openManageImages() {
   const main = $("#main"); main.replaceChildren();
   const page = h("div", { class: "page" }); main.append(page);
   page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Images · " + S.ds.name })));
-  page.append(h("div", { class: "small muted", text: `${S.images.length} images. "History" shows every change to an image's main labels and lets you go back to an earlier version. Deleting an image also deletes its labels and everyone's answers on it.` }));
+  page.append(h("div", { class: "small muted", text: `${S.images.length} images. "History" shows every change to an image's combined labels and lets you go back to an earlier version. Deleting an image also deletes its labels and everyone's answers on it.` }));
   const selAll = h("input", { type: "checkbox", id: "selAll", title: "Select all" });
   const delSel = h("button", { class: "btn sm danger", type: "button", disabled: true }, "Delete selected");
   const tb = h("tbody");
@@ -1985,7 +2058,7 @@ async function openManageImages() {
 async function deleteImages(list) {
   if (!list.length) return;
   const ok = await confirmModal({ title: list.length === 1 ? `Delete ${list[0].filename}?` : `Delete ${list.length} images?`, danger: true, confirmLabel: "Delete",
-    body: "The image file, its main labels, its label history and everyone's answers on it are deleted. This can't be undone." });
+    body: "The image file, its combined labels, its label history and everyone's answers on it are deleted. This can't be undone." });
   if (!ok) return;
   setLoadingPage("Deleting…");
   const r = await sb.storage.from("images").remove(list.map(i => i.storage_path));
@@ -2007,14 +2080,14 @@ async function historyModal(im) {
       if (!(await confirmModal({ title: `Go back to version ${v.version}?`, body: "The current labels are kept in the history, so you can switch back again later.", confirmLabel: "Restore" }))) return;
       if (await writeReference(im, v.boxes, "restored v" + v.version)) { toast(`Restored version ${v.version}`); await loadDataset(S.ds); openManageImages(); } } }, "Restore"))));
   openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Label history · " + im.filename }),
-    data.length ? null : h("div", { class: "muted", text: "No earlier versions yet. Every change you make to the main labels (decisions, imports, edits) keeps the previous version here." }),
+    data.length ? null : h("div", { class: "muted", text: "No earlier versions yet. Every change you make to the combined labels (decisions, imports, edits) keeps the previous version here." }),
     h("div", { class: "table-wrap" }, h("table", { class: "t" }, h("thead", null, h("tr", null, ...["Version", "Boxes", "Change", "When", ""].map(t => h("th", { text: t })))), h("tbody", null, ...rows))),
     h("div", { class: "row" }, h("button", { class: "btn", type: "button", onclick: closeModal }, "Close"))));
 }
-// Admin edits the main labels directly: open the editor on their own copy started from the main labels
+// Admin edits the combined labels directly: open the editor on their own copy started from the combined labels
 async function openEditorAsAdmin(im) {
   const { data: mine } = await sb.from("layers").select("id").eq("image_id", im.id).eq("profile_id", S.me.id).maybeSingle();
-  if (mine && !(await confirmModal({ title: "You already have a drawn version of this image", body: "Open your existing version? (Use \"Admin: make this the main labels\" in the editor to apply it.)", confirmLabel: "Open it" }))) return;
+  if (mine && !(await confirmModal({ title: "You already have a drawn version of this image", body: "Open your existing version? (Use \"Admin: make this the combined labels\" in the editor to apply it.)", confirmLabel: "Open it" }))) return;
   S.drawStart = "reference";
   startEditor(im, mine ? null : { from: "reference" }, { exitTo: openManageImages });
 }
@@ -2062,7 +2135,7 @@ async function openPeople() {
 }
 async function setAdmin(p) {
   const make = !p.is_admin;
-  if (!(await confirmModal({ title: make ? `Make ${p.name} an admin?` : `Remove admin rights from ${p.name}?`, body: make ? "Admins can change the main labels, add and delete images and datasets, and manage people." : "", confirmLabel: make ? "Make admin" : "Remove admin", danger: !make }))) return;
+  if (!(await confirmModal({ title: make ? `Make ${p.name} an admin?` : `Remove admin rights from ${p.name}?`, body: make ? "Admins can change the combined labels, add and delete images and datasets, and manage people." : "", confirmLabel: make ? "Make admin" : "Remove admin", danger: !make }))) return;
   if (await rpcOk("admin_set_admin", { p_profile: p.id, p_admin: make })) { toast("Done"); openPeople(); }
 }
 function resetPin(p) {
@@ -2078,7 +2151,7 @@ function resetPin(p) {
 function clearWork(p) {
   const sel = h("select", { id: "cwDs" }, h("option", { value: "", text: "All datasets" }), ...S.datasets.map(d => h("option", { value: d.id, text: d.name })));
   const form = h("form", { style: "display:grid;gap:12px" }, h("h2", { text: `Clear ${p.name}'s answers` }),
-    h("div", { class: "small muted", text: "Deletes their Quick check answers, Find missed bats areas and drawn versions. Their account stays, so they can start again. The main labels are not changed." }),
+    h("div", { class: "small muted", text: "Deletes their Quick check answers, Find missed bats areas and drawn versions. Their account stays, so they can start again. The combined labels are not changed." }),
     h("label", { class: "field" }, h("span", { text: "Which dataset" }), sel),
     h("div", { class: "row" }, h("button", { class: "btn danger", type: "submit" }, "Clear answers"), h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
   form.addEventListener("submit", async e => { e.preventDefault(); closeModal();
@@ -2158,7 +2231,7 @@ function importModal() {
     if (n) { const upd = { auto_labels: false }; if (!S.ds.labels_by) upd.labels_by = S.me.id; await sb.from("datasets").update(upd).eq("id", S.ds.id); Object.assign(S.ds, upd); }
     out.textContent = `Imported labels for ${n} images.`; await loadDataset(S.ds); };
   openModal(h("div", { style: "display:grid;gap:12px" }, h("h2", { text: "Import labels" }),
-    h("div", { class: "small muted", text: "Per-image JSON files from the desktop annotator (annotations/*.json) or a CSV with filename, label and bbox_x1…bbox_y2. Matched by file name; they become the main labels people check." }),
+    h("div", { class: "small muted", text: "Per-image JSON files from the desktop annotator (annotations/*.json) or a CSV with filename, label and bbox_x1…bbox_y2. Matched by file name; they become the combined labels people check." }),
     h("label", { class: "field" }, h("span", { text: "Files" }), inp), h("label", { class: "field" }, h("span", { text: "…or the annotations folder" }), folder), out,
     h("div", { class: "row" }, go, h("button", { class: "btn", type: "button", onclick: () => { closeModal(); goHome(); } }, "Close"))));
 }
@@ -2185,7 +2258,7 @@ function exportReference() {
 async function exportAnswers(checks) {
   const votes = await fetchAll(() => sb.from("votes").select("id,image_id,target,box_id,profile_id,answer,fixed_box,created_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id"));
   const rows = (votes || []).map(v => { const im = S.imgById.get(v.image_id) || {}; const b = voteBox(v) || {};
-    return { filename: im.filename, box_id: b.aid || v.box_id, label_at_export: b.model ? "(model's " + labelOf(b.label).name + " box)" : b.label || "(removed)", person: personName(v.profile_id), answer: v.answer, fixed_box: v.fixed_box ? [v.fixed_box.x1, v.fixed_box.y1, v.fixed_box.x2, v.fixed_box.y2].map(n => n.toFixed(2)).join(" ") : "", answered_at: v.created_at }; });
+    return { filename: im.filename, box_id: b.aid || v.box_id, label_at_export: b.from ? "(" + voteBoxLabel(v) + ")" : b.label || "(removed)", person: personName(v.profile_id), answer: v.answer, fixed_box: v.fixed_box ? [v.fixed_box.x1, v.fixed_box.y1, v.fixed_box.x2, v.fixed_box.y2].map(n => n.toFixed(2)).join(" ") : "", answered_at: v.created_at }; });
   const frows = []; for (const c of checks) for (const b of c.added || []) { const im = S.imgById.get(c.image_id) || {}; frows.push({ filename: im.filename, person: personName(c.profile_id), label: b.label, x1: b.x1.toFixed(2), y1: b.y1.toFixed(2), x2: b.x2.toFixed(2), y2: b.y2.toFixed(2) }); }
   const base = `${S.ds.name.replace(/[^A-Za-z0-9]+/g, "-")}_${stamp()}`;
   download(base + "_quick_answers.csv", toCsv(rows, ["filename", "box_id", "label_at_export", "person", "answer", "fixed_box", "answered_at"]), "text/csv");
