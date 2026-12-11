@@ -410,15 +410,21 @@ async function refreshImageVotes(im) {
 // everyone's drawn versions (Draw boxes) for this dataset
 async function loadLayers() {
   S.layers = await fetchAll(() => sb.from("layers").select("id,image_id,profile_id,status,boxes,updated_at,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id"));
-  S.layerById = new Map(S.layers.map(l => [String(l.id), l]));
+  indexLayers();
 }
+function indexLayers() {
+  S.layerById = new Map(S.layers.map(l => [String(l.id), l]));
+  S.layersByImg = new Map(); for (const l of S.layers) { if (!S.layersByImg.has(l.image_id)) S.layersByImg.set(l.image_id, []); S.layersByImg.get(l.image_id).push(l); }
+}
+const layersOf = im => (S.layersByImg && S.layersByImg.get(im.id)) || [];
+function setImageLayers(im, list) { S.layers = (S.layers || []).filter(l => l.image_id !== im.id).concat(list); indexLayers(); }
 async function loadPeople() {
   const { data } = await sb.from("profiles").select("id,name,is_admin");
   S.people = new Map((data || []).map(p => [p.id, p]));
 }
 const personName = id => (S.people.get(id) || {}).name || "Someone";
 // where a drawn version started: blank, the combined labels, a model's suggestions ("model:<key>") or someone's version
-const startedFrom = b => b === "blank" ? "blank" : b === "reference" ? "combined labels" : String(b || "").startsWith("model:") ? "model suggestions" : personName(b);
+const startedFrom = b => b === "blank" ? "blank" : b === "everything" ? "everything so far" : b === "reference" ? "combined labels" : String(b || "").startsWith("model:") ? "model suggestions" : personName(b);
 
 // ------------------------------------------------------------------ model suggestions
 // Models run on the admin's computer (model_helper/roost_model_helper.py) and store their boxes in `predictions`,
@@ -455,16 +461,30 @@ function voteBoxLabel(v) {
   const lab = labelOf(b.label).name;
   return b.from === "model" ? `model's ${lab} box` : b.from === "layer" ? `${personName(b.by)}'s ${lab} box` : `combined labels: ${lab}`;
 }
-// Answers are about a PLACE on the image, not about one list: an answer given on any box (combined labels, the model's
-// suggestions or someone's drawn boxes) counts for every box that covers the same bat (same rule as the scoring:
-// centres within 7 px, or a centre inside the other box grown by 5 px). One answer per person per place.
+// Answers are about a PLACE on the image, not about one list. They come from every task:
+//  * a Quick check answer on any box (combined labels, the model's suggestions or someone's drawn boxes);
+//  * a FINISHED drawing (Draw boxes, marked done): a box there = that person's answer (Bat / Not sure), no box = "not a bat".
+// An answer counts for every box that covers the same bat (same rule as the scoring: centres within 7 px, or a centre
+// inside the other box grown by 5 px). One answer per person per place; a Quick check answer wins over a drawing.
+const ANSWER_OF_LABEL = { BAT: "bat", AMBIGUOUS: "unsure", NON_BAT: "not_bat" };
 function placeSummary(im, box) {
   const per = new Map();
   for (const v of (S.votesByImg && S.votesByImg.get(im.id)) || []) { if (per.has(v.profile_id)) continue; const b = voteBox(v); if (b && matches(b, box)) per.set(v.profile_id, v); }
+  for (const l of layersOf(im)) { if (l.status !== "COMPLETE" || per.has(l.profile_id)) continue;
+    const b = (l.boxes || []).find(x => matches(x, box));
+    per.set(l.profile_id, { profile_id: l.profile_id, answer: b ? (ANSWER_OF_LABEL[b.label] || "bat") : "not_bat", drawn: true }); }
   if (!per.size) return null;
   const r = { n: per.size, bat: 0, not_bat: 0, unsure: 0, off: 0, mine: null, votes: [...per.values()] };
   for (const v of per.values()) { r[v.answer]++; if (v.profile_id === S.me.id) r.mine = v.answer; }
   return r;
+}
+// what the answers so far say about a place: your own answer first, otherwise the most common one (a bat / not-a-bat tie = Not sure)
+function placeVerdict(r) {
+  if (!r) return null;
+  if (r.mine) return r.mine === "off" ? "bat" : r.mine;
+  const bat = r.bat + r.off, top = Math.max(bat, r.not_bat, r.unsure);
+  if (bat === top && r.not_bat === top) return "unsure";
+  return bat === top ? "bat" : r.not_bat === top ? "not_bat" : "unsure";
 }
 const refSummary = placeSummary;
 function refBoxes(img) { return (img.reference && img.reference.boxes) || []; }
@@ -726,11 +746,13 @@ async function goHome() {
       h("button", { class: "btn", type: "button", onclick: () => openPeople() }, "People & codes"),
       h("button", { class: "btn", type: "button", onclick: () => openModels() }, "Models")),
     h("div", { class: "small muted", text: "Each dataset card has its own admin buttons: Results, Manage images, Add images, Import labels and Settings (rename, hide from helpers, answers per box, delete)." })));
-  page.append(h("div", { class: "panel small" }, h("strong", { text: "What the tasks mean" }),
-    h("div", null, h("b", { text: "Quick check: " }), "pick a list of boxes (the combined labels, the model's suggestions, or one person's drawn boxes), then go image by image answering Bat / Not a bat / Not sure for each box. About 2 seconds each."),
-    h("div", null, h("b", { text: "Find missed bats: " }), "you look over one part of an image at a time and tap any bat that has no box."),
-    h("div", null, h("b", { text: "Draw boxes: " }), "the full editor. Label an image yourself, or start from someone's labels or the model's suggestions and correct them. Your copy is saved separately."),
-    h("div", null, h("b", { text: "Combined labels: " }), "each dataset's current best labels. They start from any labels the admin imported and are rebuilt from everyone's work: drawn boxes, missed-bat taps and Quick check answers. The model's boxes only get in once people confirm them in Quick check.")));
+  page.append(h("div", { class: "panel small" }, h("strong", { text: "How it fits together" }),
+    h("div", null, h("b", { text: "1. The model suggests boxes. " }), "When images are added, the model draws the bats it thinks it sees. These are only suggestions until people check them."),
+    h("div", null, h("b", { text: "2. Quick check: " }), "fast yes/no. Pick a list (the model's suggestions, the combined labels or one person's boxes) and answer Bat / Not a bat / Not sure, box by box, image by image. About 2 seconds each."),
+    h("div", null, h("b", { text: "3. Find missed bats: " }), "look over one part of an image at a time and tap any bat that has no box yet."),
+    h("div", null, h("b", { text: "4. Draw boxes: " }), "one whole image at a time. It opens with everything known so far (the boxes, with everyone's answers applied). Fix what's wrong, add what's missing, press Done. An image is fully checked once someone has pressed Done on it."),
+    h("div", null, h("b", { text: "Combined labels: " }), "all of the above put together automatically: this is the result you download. They start from any labels the admin imported; the model's boxes only get in once people have confirmed them."),
+    h("div", { class: "muted", text: "Every answer counts once per spot on the image, whichever task it came from. Say a box is a bat in Quick check and Draw boxes shows it as a bat; finish an image in Draw boxes and Quick check won't ask you about it again." })));
   if (!S.me.is_admin) page.append(h("div", { class: "row small" }, h("button", { class: "btn sm ghost", type: "button", onclick: adminCodeModal }, "Project admin? Unlock admin tools")));
 }
 function datasetCard(ds, ov, pv) {
@@ -745,7 +767,7 @@ function datasetCard(ds, ov, pv) {
     imgs.length ? h("div", { class: "small muted", text: `${imgs.length} images · ${ov.answers || 0} Quick check answers so far · ${ov.mine || 0} by you` }) : null,
     imgs.length ? h("button", { class: "task main", type: "button", onclick: () => open(startQuickCheck) }, h("strong", { text: "Quick check" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Is this a bat? Pick a list (combined labels, the model, a person), then go image by image." })) : null,
     imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(startFindMissed) }, h("strong", { text: "Find missed bats" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Tap bats that have no box." })) : null,
-    imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(openDrawPicker) }, h("strong", { text: "Draw boxes" }), h("span", { text: "›" }), h("span", { class: "muted", text: "Label an image, or correct someone's labels." })) : null);
+    imgs.length ? h("button", { class: "task", type: "button", onclick: () => open(openDrawPicker) }, h("strong", { text: "Draw boxes" }), h("span", { text: "›" }), h("span", { class: "muted", text: "One whole image at a time: fix the boxes, add missed bats, press Done." })) : null);
   if (ds.guidelines) card.append(h("details", null, h("summary", { class: "small", text: "Guidelines" }), h("div", { class: "small", style: "white-space:pre-wrap;margin-top:6px", text: ds.guidelines })));
   if (S.me.is_admin) card.append(modelLine(ds, ov, pv));
   if (S.me.is_admin) card.append(h("div", { class: "small muted", text: ds.auto_labels ? `Combined labels: built automatically from everyone's work${ds.auto_labels_at ? " · updated " + new Date(ds.auto_labels_at).toLocaleString() : ""}` : "Combined labels: managed by you (imported / your decisions)" }));
@@ -817,6 +839,34 @@ function adminCodeModal() {
     if (error || (data && data.error)) { err.textContent = "That code isn't right."; go.disabled = false; return; }
     S.me.is_admin = true; closeModal(); toast("Admin tools unlocked"); goHome(); });
   openModal(form);
+}
+
+// ================================================================== EVERYTHING KNOWN SO FAR (one image)
+// The starting point for Draw boxes: the combined labels, finished drawings, missed-bat taps and the model's suggestions,
+// with every answer applied (placeVerdict): places people rejected are left out, confirmed ones are Bat, a "box is off"
+// fix moves the box. Model boxes nobody has answered yet stay as the model drew them (marked "model" in the list).
+async function everythingSoFar(im) {
+  const [, lr, ar] = await Promise.all([refreshImageVotes(im),
+    sb.from("layers").select("id,image_id,profile_id,status,boxes,updated_at").eq("image_id", im.id),
+    sb.from("area_checks").select("profile_id,added").eq("image_id", im.id)]);
+  if (!lr.error) setImageLayers(im, lr.data || []);
+  const cands = [];
+  for (const b of refBoxes(im)) cands.push({ b, kind: "ref" });
+  for (const l of layersOf(im)) if (l.status === "COMPLETE") for (const b of l.boxes || []) cands.push({ b, kind: "drawn" });
+  for (const c of (ar.data || [])) for (const b of c.added || []) cands.push({ b, kind: "tap" });
+  const p = S.preds && S.preds.get(im.id); if (p) for (const b of p.boxes) cands.push({ b, kind: "model" });
+  const out = [], gone = []; let fromModel = 0, unchecked = 0;
+  for (const c of cands) {
+    if (!isCheckable(c.b)) { if (c.kind === "ref") out.push({ id: c.b.id, src: c.b.id, label: c.b.label, x1: c.b.x1, y1: c.b.y1, x2: c.b.x2, y2: c.b.y2 }); continue; }   // non-bat regions stay as they are
+    if (c.kind !== "ref" && (out.some(o => isCheckable(o) && matches(o, c.b)) || gone.some(g => matches(g, c.b)))) continue;   // this place is already decided
+    const r = placeSummary(im, c.b), v = placeVerdict(r);
+    if (v === "not_bat") { gone.push(c.b); continue; }
+    const fix = r && r.votes.filter(x => x.answer === "off" && x.fixed_box).pop(), g = fix ? fix.fixed_box : c.b;
+    out.push({ id: c.kind === "ref" ? c.b.id : uid8(), src: c.kind === "ref" ? c.b.id : c.kind === "model" ? "model:" + c.b.id : c.kind,
+      label: v === "bat" ? "BAT" : v === "unsure" ? "AMBIGUOUS" : c.b.label, x1: g.x1, y1: g.y1, x2: g.x2, y2: g.y2 });
+    if (c.kind === "model") { fromModel++; if (!r) unchecked++; }
+  }
+  return { boxes: out, rejected: gone.length, fromModel, unchecked };
 }
 
 // ================================================================== QUICK CHECK
@@ -1011,8 +1061,12 @@ async function startFindMissed() {
   let checks, layers;
   try { [checks, layers] = await Promise.all([
     fetchAll(() => sb.from("area_checks").select("id,image_id,area,profile_id,added,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id")),
-    fetchAll(() => sb.from("layers").select("id,image_id,profile_id,boxes,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id")), loadPeople()]); }
+    fetchAll(() => sb.from("layers").select("id,image_id,profile_id,status,boxes,images!inner(dataset_id)").eq("images.dataset_id", S.ds.id).order("id")), loadPeople()]); }
   catch (error) { toast(errText(error)); return goHome(); }
+  // a finished drawing (Draw boxes, Done) means that person looked over every part of the image
+  for (const l of layers) if (l.status === "COMPLETE") for (const a of areasOf(S.imgById.get(l.image_id) || {})) checks.push({ image_id: l.image_id, area: a.i, profile_id: l.profile_id, added: [], fromDrawing: true });
+  // the model's boxes that people haven't rejected are "already marked" too
+  const modelShown = new Map(); for (const im of S.images) { const p = S.preds && S.preds.get(im.id); if (p) modelShown.set(im.id, p.boxes.filter(b => placeVerdict(placeSummary(im, b)) !== "not_bat")); }
   // boxes people drew in Draw boxes count as "already marked" too
   const drawn = new Map(); for (const l of layers) for (const b of l.boxes || []) if (isCheckable(b)) { if (!drawn.has(l.image_id)) drawn.set(l.image_id, []); drawn.get(l.image_id).push(b); }
   const cnt = new Map(), mine = new Map(), finds = new Map();
@@ -1055,7 +1109,7 @@ async function startFindMissed() {
     h("div", { class: "qtext", text: "Look over the bright area. Tap a bat that has no box, or drag to draw one." }),
     h("div", { class: "row", style: "justify-content:center" }, h("span", { class: "small", text: "New boxes are:" }), labSeg, removeBtn, undoBtn),
     h("div", { class: "row", style: "justify-content:center" }, prevBtn, count, nextBtn),
-    h("div", { class: "hint", text: "Already marked: solid = combined labels, dashed purple = drawn in Draw boxes, dashed blue = other helpers' taps. Click a box you added to select it, then drag it or its corners. Right-drag, Space-drag or two fingers move the image. Enter = next area. \"Images…\" goes to any image, also ones you've done." }));
+    h("div", { class: "hint", text: "Already marked: solid = combined labels, dashed purple = drawn in Draw boxes, dashed blue = other helpers' taps, dotted grey = the model's suggestions (people check those in Quick check). Click a box you added to select it, then drag it or its corners. Right-drag, Space-drag or two fingers move the image. Enter = next area. \"Images…\" goes to any image, also ones you've done." }));
 
   let qi = 0, added = [], sel = -1, undoS = [], draft = null, history = [], saving = false, doneN = 0;
   W = { pic: null, panTool: false,
@@ -1067,6 +1121,7 @@ async function startFindMissed() {
       for (const b of refBoxes(it.img)) if (isCheckable(b)) strokeBox(x, b, labelOf(b.label).color, { width: 1.5, alpha: .85 });
       for (const b of drawn.get(it.img.id) || []) strokeBox(x, b, "#C9A0FF", { width: 1.5, dash: [5, 3] });
       for (const b of finds.get(it.img.id) || []) strokeBox(x, b, "#9EC5FF", { width: 1.5, dash: [3, 3] });
+      for (const b of modelShown.get(it.img.id) || []) strokeBox(x, b, "#C8CFCC", { width: 1.2, alpha: .8, dash: [2, 3] });
       added.forEach((b, i) => { strokeBox(x, b, labelOf(b.label).color, { width: i === sel ? 3 : 2.5, halo: true });
         if (i === sel) for (const [hx, hy] of handles(b)) { const sx = hx * V.scale + V.ox, sy = hy * V.scale + V.oy; x.fillStyle = "#fff"; x.fillRect(sx - 4, sy - 4, 8, 8); } });
       if (draft) strokeBox(x, normBox(draft), labelOf(curLabel).color, { dash: [5, 3] });
@@ -1245,7 +1300,7 @@ async function openDrawPicker() {
   const main = $("#main"); main.replaceChildren(); document.body.classList.remove("working");
   const page = h("div", { class: "page" }); main.append(page);
   page.append(h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => goHome() }, "← Back"), h("h2", { text: "Draw boxes · " + S.ds.name })));
-  page.append(h("div", { class: "small muted", text: "Pick an image. You can start from a blank image, or from someone's labels and correct them. Either way your version is saved separately. To spread the work, prefer images nobody has drawn yet." }));
+  page.append(h("div", { class: "small muted", text: "Pick an image. It opens with everything known so far (combined labels and the model's suggestions, with everyone's answers applied). Fix the boxes, draw any bat still missing, and press Done: then the image is fully checked by you. Your version is saved separately. To spread the work, prefer images nobody has drawn yet." }));
   const onlyFree = h("input", { type: "checkbox", id: "onlyFree" }); onlyFree.checked = lsGet("roost:onlyFree", false);
   page.append(h("div", { class: "row" },
     untouched.length ? h("button", { class: "btn primary", type: "button", onclick: () => startChooser(untouched[0], [], {}) }, `Open the next image nobody has drawn (${untouched.length} left)`)
@@ -1287,12 +1342,18 @@ async function startChooser(im, others, opts = {}) {
     const free = await nextFreeImage(im);
     if (free) note.append(h("div", { class: "row", style: "margin-top:8px" }, h("button", { class: "btn sm primary", type: "button", onclick: () => { closeModal(); startChooser(free, [], opts); } }, "Take me to an image nobody has drawn")));
   }
+  const best = await everythingSoFar(im).catch(() => null);
+  const nb = best ? best.boxes.filter(isCheckable).length : 0;
+  const bestSub = !best ? "Couldn't load it; try again." : nb ? `${nb} box${nb === 1 ? "" : "es"}: the combined labels and the model's suggestions, with everyone's Quick check answers, missed-bat taps and finished drawings already applied${best.rejected ? ` (${best.rejected} box${best.rejected === 1 ? "" : "es"} people rejected are left out)` : ""}${best.unchecked ? `. ${best.unchecked} of the model's boxes nobody has checked yet are marked "model"` : ""}. Fix what's wrong, draw any bat still missing, then press Done.`
+    : "Nobody has marked anything here yet (no labels, no model suggestions). Draw every bat you see, then press Done.";
   openModal(h("div", { style: "display:grid;gap:10px" }, h("h2", { text: im.filename }), note,
-    h("div", { class: "small muted", text: "How do you want to start? Your version is saved separately; nobody else's labels change." }),
-    sug ? opt("Fix the model's suggestions", `${sugBat} bat${sugBat === 1 ? "" : "s"}${sugUns ? ` and ${sugUns} not-sure box${sugUns === 1 ? "" : "es"}` : ""} already drawn by the model. Delete the wrong ones, fix sizes, add any it missed.`, () => startEditor(im, { from: "model", sug }, opts)) : null,
-    opt("Start blank", "Label it yourself without seeing anyone's boxes.", () => startEditor(im, { from: "blank" }, opts)),
-    refN ? opt("Correct the combined labels", `${refN} bat/unsure boxes to check and fix.`, () => startEditor(im, { from: "reference" }, opts)) : null,
-    ...others.map(l => opt(`Correct ${personName(l.profile_id)}'s labels`, "Start from their version.", () => startEditor(im, { from: l.profile_id, layerId: l.id }, opts))),
+    h("div", { class: "small muted", text: "Your version is saved separately; nobody else's labels change. When you press Done, the image counts as fully checked by you, and your boxes count as your answers everywhere (Quick check won't ask you about this image again)." }),
+    best ? h("button", { class: "task main", type: "button", onclick: () => { closeModal(); startEditor(im, { from: "everything", draft: best }, opts); } }, h("strong", { text: "Start from everything so far (recommended)" }), h("span", { text: "›" }), h("span", { class: "muted", text: bestSub })) : null,
+    opt("Start blank", "For an independent second opinion: you won't see anyone's boxes.", () => startEditor(im, { from: "blank" }, opts)),
+    h("details", null, h("summary", { class: "small", text: "Other starting points" }), h("div", { style: "display:grid;gap:8px;margin-top:8px" },
+      sug ? opt("Only the model's raw suggestions", `${sugBat} bat${sugBat === 1 ? "" : "s"}${sugUns ? ` and ${sugUns} not-sure box${sugUns === 1 ? "" : "es"}` : ""} exactly as the model drew them, ignoring everyone's answers.`, () => startEditor(im, { from: "model", sug }, opts)) : null,
+      refN ? opt("Only the combined labels", `${refN} bat/unsure boxes, without the model's unchecked suggestions.`, () => startEditor(im, { from: "reference" }, opts)) : null,
+      ...others.map(l => opt(`Only ${personName(l.profile_id)}'s version`, "Start from their boxes.", () => startEditor(im, { from: l.profile_id, layerId: l.id }, opts))))),
     h("button", { class: "btn", type: "button", onclick: closeModal }, "Cancel")));
 }
 // The next image (after `im`, wrapping around) that nobody has drawn
@@ -1309,8 +1370,9 @@ async function openNeighbour(im, delta, opts) {
   const { data: ls } = await sb.from("layers").select("id,profile_id").eq("image_id", t.id);
   const mine = (ls || []).find(l => l.profile_id === S.me.id), others = (ls || []).filter(l => l.profile_id !== S.me.id);
   if (mine) return startEditor(t, null, opts);
-  const mode = S.drawStart || "blank";
+  const mode = S.drawStart || "everything";
   if (mode === "blank") return startEditor(t, { from: "blank" }, opts);
+  if (mode === "everything") { const d = await everythingSoFar(t).catch(() => null); if (d) return startEditor(t, { from: "everything", draft: d }, opts); }
   if (mode === "model") { const sg = await modelSuggestion(t).catch(() => null); if (sg) return startEditor(t, { from: "model", sug: sg }, opts); }
   if (mode === "reference" && refBoxes(t).some(isCheckable)) return startEditor(t, { from: "reference" }, opts);
   const theirs = others.find(l => l.profile_id === mode);
@@ -1324,6 +1386,7 @@ async function startEditor(im, start, opts = {}) {
   { const { data } = await sb.from("layers").select("*").eq("image_id", im.id).eq("profile_id", S.me.id).maybeSingle(); layer = data; }
   let boxes = [], basedOn = "blank";
   if (layer) { boxes = layer.boxes || []; basedOn = layer.based_on; }
+  else if (start && start.from === "everything") { const d = start.draft || await everythingSoFar(im); boxes = d.boxes.map(b => Object.assign({}, b)); basedOn = "everything"; }
   else if (start && start.from === "reference") { boxes = refBoxes(im).filter(isCheckable).map(b => ({ id: b.id, src: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })); basedOn = "reference"; }
   else if (start && start.from === "model") { const sg = start.sug || await modelSuggestion(im).catch(() => null); boxes = ((sg && sg.boxes) || []).map(b => ({ id: b.id, src: b.id, label: b.label, x1: b.x1, y1: b.y1, x2: b.x2, y2: b.y2 })); basedOn = "model:" + (sg ? sg.model.key : "unknown"); }
   else if (start && start.layerId) { const { data } = await sb.from("layers").select("boxes").eq("id", start.layerId).maybeSingle(); boxes = ((data && data.boxes) || []).map(b => Object.assign({}, b, { src: b.id })); basedOn = start.from; }
@@ -1353,7 +1416,7 @@ async function startEditor(im, start, opts = {}) {
   const note = h("textarea", { rows: 2, placeholder: "Note about this image (optional)" }); note.value = (layer && layer.note) || "";
   const finishBtn = h("button", { class: "btn", type: "button" }, "Mark done");
   const doneNext = h("button", { class: "btn primary", type: "button", disabled: pos >= S.images.length - 1, title: "Mark this image done and open the next one" }, "Done · next image ›");
-  side.append(h("div", { class: "banner info small", text: opts.exitTo === openManageImages ? "Admin: you're editing a copy of the combined labels. Press \"Admin: make this the combined labels\" to apply it." : basedOn === "blank" ? "Your own labels, starting blank." : basedOn === "reference" ? "Your corrected copy of the combined labels. The originals don't change." : String(basedOn).startsWith("model:") ? "You're fixing the model's suggestions: Bat boxes are the ones it is sure about, Not sure boxes are worth a closer look. Delete wrong boxes (D), adjust sizes, draw any bat it missed. This becomes your own version; the model's boxes stay as they were." : `Your corrected copy of ${personName(basedOn)}'s labels. Theirs don't change.` }),
+  side.append(h("div", { class: "banner info small", text: opts.exitTo === openManageImages ? "Admin: you're editing a copy of the combined labels. Press \"Admin: make this the combined labels\" to apply it." : basedOn === "blank" ? "Your own labels, starting blank." : basedOn === "everything" ? "You're starting from everything known so far: the combined labels and the model's suggestions, with people's answers applied. Boxes marked \"model\" in the list haven't been checked by anyone yet. Delete wrong boxes (D), fix sizes, draw any bat that's still missing, then press Done · next image. Done means: every box right, no bat missing." : basedOn === "reference" ? "Your corrected copy of the combined labels. The originals don't change." : String(basedOn).startsWith("model:") ? "You're fixing the model's suggestions: Bat boxes are the ones it is sure about, Not sure boxes are worth a closer look. Delete wrong boxes (D), adjust sizes, draw any bat it missed. This becomes your own version; the model's boxes stay as they were." : `Your corrected copy of ${personName(basedOn)}'s labels. Theirs don't change.` }),
     h("div", { class: "eyebrow", text: "Class to draw" }), labelBox,
     h("div", { class: "row" }, h("div", { class: "eyebrow", text: "Boxes" }), h("span", { class: "spacer" }), counts), list,
     h("div", { class: "row" }, h("button", { class: "btn sm", type: "button", onclick: () => undo() }, "Undo"), h("button", { class: "btn sm", type: "button", onclick: () => redo() }, "Redo"), h("button", { class: "btn sm danger", type: "button", onclick: () => del() }, "Delete")),
@@ -1366,7 +1429,7 @@ async function startEditor(im, start, opts = {}) {
   const renderList = () => {
     const c = {}; boxes.forEach(b => (c[b.label] = (c[b.label] || 0) + 1)); counts.textContent = labs.map(l => `${l.name}: ${c[l.key] || 0}`).join("  ");
     list.replaceChildren(...boxes.map((b, i) => visible(b) ? h("button", { class: "li" + (i === sel ? " cur" : ""), type: "button", onclick: () => { sel = i; renderList(); viewBox(b, W.pic.bmp.width, W.pic.bmp.height, true, 10); } },
-      h("span", { class: "nm" }, h("span", { class: "sw", style: `border-color:${labelOf(b.label).color};margin-right:6px` }), labelOf(b.label).name, h("span", { class: "muted mono small", text: `  ${Math.round(b.x2 - b.x1)}×${Math.round(b.y2 - b.y1)}` })),
+      h("span", { class: "nm" }, h("span", { class: "sw", style: `border-color:${labelOf(b.label).color};margin-right:6px` }), labelOf(b.label).name, h("span", { class: "muted mono small", text: `  ${Math.round(b.x2 - b.x1)}×${Math.round(b.y2 - b.y1)}` }), String(b.src || "").startsWith("model:") ? h("span", { class: "chip", style: "margin-left:6px;font-size:11px;padding:0 6px", text: "model" }) : null),
       h("span", { class: "small muted", text: String(i + 1) })) : null));
     syncTxt.textContent = saving ? "Saving…" : dirty ? "Unsaved" : (layer || savedOnce) ? "Saved" : "Nothing to save yet";
     finishBtn.textContent = status === "COMPLETE" ? "Done ✓ (reopen)" : "Mark done";
