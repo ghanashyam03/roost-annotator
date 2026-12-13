@@ -465,14 +465,15 @@ function voteBoxLabel(v) {
 //  * a Quick check answer on any box (combined labels, the model's suggestions or someone's drawn boxes);
 //  * a FINISHED drawing (Draw boxes, marked done): a box there = that person's answer (Bat / Not sure), no box = "not a bat".
 // An answer counts for every box that covers the same bat (same rule as the scoring: centres within 7 px, or a centre
-// inside the other box grown by 5 px). One answer per person per place; a Quick check answer wins over a drawing.
+// inside the other box grown by 5 px). One answer per person per place; a finished drawing wins over that person's Quick check answer
+// (it is the later, whole-image judgment), the same rule as computeConsensus.
 const ANSWER_OF_LABEL = { BAT: "bat", AMBIGUOUS: "unsure", NON_BAT: "not_bat" };
 function placeSummary(im, box) {
   const per = new Map();
-  for (const v of (S.votesByImg && S.votesByImg.get(im.id)) || []) { if (per.has(v.profile_id)) continue; const b = voteBox(v); if (b && matches(b, box)) per.set(v.profile_id, v); }
   for (const l of layersOf(im)) { if (l.status !== "COMPLETE" || per.has(l.profile_id)) continue;
     const b = (l.boxes || []).find(x => matches(x, box));
     per.set(l.profile_id, { profile_id: l.profile_id, answer: b ? (ANSWER_OF_LABEL[b.label] || "bat") : "not_bat", drawn: true }); }
+  for (const v of (S.votesByImg && S.votesByImg.get(im.id)) || []) { if (per.has(v.profile_id)) continue; const b = voteBox(v); if (b && matches(b, box)) per.set(v.profile_id, v); }
   if (!per.size) return null;
   const r = { n: per.size, bat: 0, not_bat: 0, unsure: 0, off: 0, mine: null, votes: [...per.values()] };
   for (const v of per.values()) { r[v.answer]++; if (v.profile_id === S.me.id) r.mine = v.answer; }
